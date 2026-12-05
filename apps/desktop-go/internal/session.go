@@ -1,0 +1,372 @@
+package internal
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/google/uuid"
+)
+
+type WireEnvelope struct {
+	Version struct {
+		Major int `json:"major"`
+		Minor int `json:"minor"`
+	} `json:"version"`
+	Payload struct {
+		Type string          `json:"type"`
+		Data json.RawMessage `json:"data,omitempty"`
+	} `json:"payload"`
+}
+
+type PendingOutbound struct {
+	FilePath        string
+	ByteSize        int64
+	DirectEndpoints []string
+	DirectToken     string
+}
+
+type PendingInbound struct {
+	FileName  string
+	ByteSize  int64
+	SHA256Hex string
+	DestDir   string
+}
+
+type DaemonSession struct {
+	Keypair     *LocalKeypair
+	DisplayName string
+	BinaryPath  string
+	HubBaseURL  string
+	Profile     string
+
+	mu           sync.Mutex
+	conn         *websocket.Conn
+	trustedPeers map[string]bool
+	outbound     map[string]*PendingOutbound
+	inbound      map[string]*PendingInbound
+}
+
+func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken string) error {
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		return err
+	}
+	defer conn.CloseNow()
+
+	s.mu.Lock()
+	s.conn = conn
+	if s.trustedPeers == nil {
+		s.trustedPeers = make(map[string]bool)
+	}
+	if s.outbound == nil {
+		s.outbound = make(map[string]*PendingOutbound)
+	}
+	if s.inbound == nil {
+		s.inbound = make(map[string]*PendingInbound)
+	}
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		if s.conn == conn {
+			s.conn = nil
+		}
+		s.mu.Unlock()
+	}()
+
+	if err := s.sendMsg(ctx, conn, "hello", map[string]any{
+		"device_id":      s.Keypair.DeviceID.String(),
+		"display_name":   s.DisplayName,
+		"platform":       "desktop",
+		"public_key_hex": s.Keypair.PublicKeyHex(),
+	}); err != nil {
+		return err
+	}
+
+	pingCtx, cancelPing := context.WithCancel(ctx)
+	defer cancelPing()
+	go s.pingLoop(pingCtx, conn)
+
+	for {
+		var env WireEnvelope
+		if err := wsjson.Read(ctx, conn, &env); err != nil {
+			return err
+		}
+
+		switch env.Payload.Type {
+		case "auth_challenge":
+			var ch struct {
+				NonceHex        string `json:"nonce_hex"`
+				HubPublicKeyHex string `json:"hub_public_key_hex"`
+			}
+			if err := json.Unmarshal(env.Payload.Data, &ch); err != nil {
+				return err
+			}
+			sig, err := s.Keypair.SignChallenge(ch.NonceHex, ch.HubPublicKeyHex)
+			if err != nil {
+				return err
+			}
+			var tokPtr *string
+			if inviteToken != "" {
+				tok := inviteToken
+				tokPtr = &tok
+				inviteToken = ""
+			}
+			if err := s.sendMsg(ctx, conn, "auth_response", map[string]any{
+				"signature_hex": sig,
+				"invite_token":  tokPtr,
+			}); err != nil {
+				return err
+			}
+
+		case "welcome":
+			var w struct {
+				HubName    string        `json:"hub_name"`
+				TrustState string        `json:"trust_state"`
+				Devices    []PeerSummary `json:"devices"`
+			}
+			if err := json.Unmarshal(env.Payload.Data, &w); err == nil {
+				s.updateTrustedPeers(w.Devices)
+				_ = SyncDolphinMenuProfile(s.Keypair.DeviceID.String(), w.Devices, s.BinaryPath, s.Profile)
+			}
+
+		case "transfer_offer":
+			var offer struct {
+				TransferID  string `json:"transfer_id"`
+				SenderID    string `json:"sender_id"`
+				RecipientID string `json:"recipient_id"`
+				FileName    string `json:"file_name"`
+				ByteSize    int64  `json:"byte_size"`
+				SHA256Hex   string `json:"sha256_hex"`
+			}
+			if err := json.Unmarshal(env.Payload.Data, &offer); err != nil {
+				continue
+			}
+			if !s.isTrustedPeer(offer.SenderID) {
+				_ = s.sendMsg(ctx, conn, "transfer_decision", map[string]any{
+					"transfer_id": offer.TransferID,
+					"accepted":    false,
+				})
+				continue
+			}
+
+			home, _ := os.UserHomeDir()
+			destDir := filepath.Join(home, "Downloads", "AirBridge")
+			ticket, err := SpawnDirectReceiver(
+				offer.TransferID,
+				offer.FileName,
+				offer.ByteSize,
+				offer.SHA256Hex,
+				destDir,
+			)
+			if err != nil {
+				continue
+			}
+
+			s.mu.Lock()
+			s.inbound[offer.TransferID] = &PendingInbound{
+				FileName:  offer.FileName,
+				ByteSize:  offer.ByteSize,
+				SHA256Hex: offer.SHA256Hex,
+				DestDir:   destDir,
+			}
+			s.mu.Unlock()
+
+			go func(tid, fname string, done <-chan error) {
+				if err := <-done; err == nil {
+					s.mu.Lock()
+					delete(s.inbound, tid)
+					s.mu.Unlock()
+					NotifyDesktop("File Received", fmt.Sprintf("%s saved to Downloads/AirBridge", fname))
+				}
+			}(offer.TransferID, offer.FileName, ticket.DoneCh)
+
+			_ = s.sendMsg(ctx, conn, "transfer_decision", map[string]any{
+				"transfer_id":      offer.TransferID,
+				"accepted":         true,
+				"direct_endpoints": ticket.Endpoints,
+				"direct_token":     ticket.Token,
+			})
+
+		case "transfer_decision":
+			var dec struct {
+				TransferID      string   `json:"transfer_id"`
+				Accepted        bool     `json:"accepted"`
+				DirectEndpoints []string `json:"direct_endpoints"`
+				DirectToken     string   `json:"direct_token"`
+			}
+			if err := json.Unmarshal(env.Payload.Data, &dec); err == nil {
+				s.mu.Lock()
+				if item, ok := s.outbound[dec.TransferID]; ok {
+					if !dec.Accepted {
+						delete(s.outbound, dec.TransferID)
+						NotifyDesktop("Transfer Declined", filepath.Base(item.FilePath))
+					} else {
+						item.DirectEndpoints = dec.DirectEndpoints
+						item.DirectToken = dec.DirectToken
+					}
+				}
+				s.mu.Unlock()
+			}
+
+		case "transfer_ready":
+			var ready struct {
+				TransferID string `json:"transfer_id"`
+				RelayPath  string `json:"relay_path"`
+				RelayToken string `json:"relay_token"`
+			}
+			if err := json.Unmarshal(env.Payload.Data, &ready); err != nil {
+				continue
+			}
+
+			if strings.HasSuffix(ready.RelayPath, "/download") {
+				s.handleInboundRelayDownload(ready.TransferID, ready.RelayPath, ready.RelayToken)
+				continue
+			}
+
+			s.mu.Lock()
+			item, ok := s.outbound[ready.TransferID]
+			if ok {
+				delete(s.outbound, ready.TransferID)
+			}
+			s.mu.Unlock()
+
+			if ok {
+				go func(it *PendingOutbound, tid, rPath, rTok string) {
+					route, err := SendWithDirectFallback(
+						it.FilePath,
+						it.ByteSize,
+						tid,
+						it.DirectEndpoints,
+						it.DirectToken,
+						s.HubBaseURL,
+						rPath,
+						rTok,
+					)
+					if err != nil {
+						NotifyDesktop("Send Failed", fmt.Sprintf("%s: %v", filepath.Base(it.FilePath), err))
+					} else {
+						NotifyDesktop("Sent via "+route, filepath.Base(it.FilePath))
+					}
+				}(item, ready.TransferID, ready.RelayPath, ready.RelayToken)
+			}
+		}
+	}
+}
+
+func (s *DaemonSession) QueueFileSend(ctx context.Context, recipientID, filePath string) error {
+	size, shaHex, err := HashFileSHA256(filePath)
+	if err != nil {
+		return err
+	}
+	tid := uuid.New().String()
+
+	s.mu.Lock()
+	conn := s.conn
+	if conn == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("not connected to hub")
+	}
+	s.outbound[tid] = &PendingOutbound{
+		FilePath: filePath,
+		ByteSize: size,
+	}
+	s.mu.Unlock()
+
+	if err := s.sendMsg(ctx, conn, "transfer_offer", map[string]any{
+		"transfer_id":  tid,
+		"sender_id":    s.Keypair.DeviceID.String(),
+		"recipient_id": recipientID,
+		"file_name":    filepath.Base(filePath),
+		"byte_size":    size,
+		"sha256_hex":   shaHex,
+	}); err != nil {
+		s.mu.Lock()
+		delete(s.outbound, tid)
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (s *DaemonSession) pingLoop(ctx context.Context, conn *websocket.Conn) {
+	ticker := time.NewTicker(25 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = s.sendMsg(ctx, conn, "ping", nil)
+		}
+	}
+}
+
+func (s *DaemonSession) updateTrustedPeers(devices []PeerSummary) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trustedPeers = make(map[string]bool, len(devices))
+	ownID := s.Keypair.DeviceID.String()
+	for _, d := range devices {
+		if d.ID != ownID && d.TrustState == "trusted" {
+			s.trustedPeers[d.ID] = true
+		}
+	}
+}
+
+func (s *DaemonSession) isTrustedPeer(deviceID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.trustedPeers[deviceID]
+}
+
+func (s *DaemonSession) handleInboundRelayDownload(transferID, relayPath, relayToken string) {
+	s.mu.Lock()
+	inItem, ok := s.inbound[transferID]
+	if ok {
+		delete(s.inbound, transferID)
+	}
+	s.mu.Unlock()
+
+	if !ok {
+		return
+	}
+	go func() {
+		if _, err := DownloadFromHubRelay(
+			s.HubBaseURL,
+			relayPath,
+			relayToken,
+			transferID,
+			inItem.FileName,
+			inItem.ByteSize,
+			inItem.SHA256Hex,
+			inItem.DestDir,
+		); err == nil {
+			NotifyDesktop("File Received (Relay)", fmt.Sprintf("%s saved to Downloads/AirBridge", inItem.FileName))
+		}
+	}()
+}
+
+func (s *DaemonSession) sendMsg(ctx context.Context, conn *websocket.Conn, msgType string, data any) error {
+	var env WireEnvelope
+	env.Version.Major = 1
+	env.Version.Minor = 0
+	env.Payload.Type = msgType
+	if data != nil {
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		env.Payload.Data = raw
+	}
+	return wsjson.Write(ctx, conn, env)
+}
