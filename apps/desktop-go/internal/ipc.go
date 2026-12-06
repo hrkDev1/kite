@@ -14,8 +14,10 @@ import (
 )
 
 type SendCommand struct {
+	Action      string   `json:"action,omitempty"`
 	RecipientID string   `json:"recipient_id"`
 	FilePaths   []string `json:"file_paths"`
+	Passcode    string   `json:"passcode,omitempty"`
 }
 
 func SocketPath() string {
@@ -46,6 +48,15 @@ func SendViaRunningDaemonProfile(profile string, cmd SendCommand) error {
 	}
 	defer conn.Close()
 	return json.NewEncoder(conn).Encode(cmd)
+}
+
+func IsDaemonRunningProfile(profile string) bool {
+	conn, err := net.Dial("unix", SocketPathProfile(profile))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func ListenIPC(ctx context.Context, onSend func(ctx context.Context, cmd SendCommand)) error {
@@ -87,7 +98,10 @@ func ListenIPCProfile(ctx context.Context, profile string, onSend func(ctx conte
 				return
 			}
 			var cmd SendCommand
-			if err := json.Unmarshal(scanner.Bytes(), &cmd); err != nil || cmd.RecipientID == "" {
+			if err := json.Unmarshal(scanner.Bytes(), &cmd); err != nil {
+				return
+			}
+			if cmd.Action != "reconnect" && cmd.RecipientID == "" {
 				return
 			}
 			for i, p := range cmd.FilePaths {

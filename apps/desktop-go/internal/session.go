@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -79,7 +78,10 @@ func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken s
 		if s.conn == conn {
 			s.conn = nil
 		}
+		s.trustedPeers = make(map[string]bool)
 		s.mu.Unlock()
+		_ = SaveCachedPeers(s.Profile, s.Keypair.DeviceID.String(), nil)
+		_ = SyncDolphinMenuProfile(s.Keypair.DeviceID.String(), nil, s.BinaryPath, s.Profile)
 	}()
 
 	if err := s.sendMsg(ctx, conn, "hello", map[string]any{
@@ -135,6 +137,7 @@ func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken s
 			}
 			if err := json.Unmarshal(env.Payload.Data, &w); err == nil {
 				s.updateTrustedPeers(w.Devices)
+				_ = SaveCachedPeers(s.Profile, s.Keypair.DeviceID.String(), w.Devices)
 				_ = SyncDolphinMenuProfile(s.Keypair.DeviceID.String(), w.Devices, s.BinaryPath, s.Profile)
 			}
 
@@ -158,8 +161,7 @@ func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken s
 				continue
 			}
 
-			home, _ := os.UserHomeDir()
-			destDir := filepath.Join(home, "Downloads", "AirBridge")
+			destDir := EffectiveReceiveDir(s.Profile)
 			ticket, err := SpawnDirectReceiver(
 				offer.TransferID,
 				offer.FileName,
@@ -189,19 +191,27 @@ func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken s
 				}
 			}(offer.TransferID, offer.FileName, ticket.DoneCh)
 
+			var directPayload any
+			if len(ticket.Endpoints) > 0 && ticket.Token != "" {
+				directPayload = map[string]any{
+					"candidates":   ticket.Endpoints,
+					"direct_token": ticket.Token,
+				}
+			}
 			_ = s.sendMsg(ctx, conn, "transfer_decision", map[string]any{
-				"transfer_id":      offer.TransferID,
-				"accepted":         true,
-				"direct_endpoints": ticket.Endpoints,
-				"direct_token":     ticket.Token,
+				"transfer_id":     offer.TransferID,
+				"accepted":        true,
+				"direct_endpoint": directPayload,
 			})
 
 		case "transfer_decision":
 			var dec struct {
-				TransferID      string   `json:"transfer_id"`
-				Accepted        bool     `json:"accepted"`
-				DirectEndpoints []string `json:"direct_endpoints"`
-				DirectToken     string   `json:"direct_token"`
+				TransferID     string `json:"transfer_id"`
+				Accepted       bool   `json:"accepted"`
+				DirectEndpoint *struct {
+					Candidates  []string `json:"candidates"`
+					DirectToken string   `json:"direct_token"`
+				} `json:"direct_endpoint"`
 			}
 			if err := json.Unmarshal(env.Payload.Data, &dec); err == nil {
 				s.mu.Lock()
@@ -209,9 +219,9 @@ func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken s
 					if !dec.Accepted {
 						delete(s.outbound, dec.TransferID)
 						NotifyDesktop("Transfer Declined", filepath.Base(item.FilePath))
-					} else {
-						item.DirectEndpoints = dec.DirectEndpoints
-						item.DirectToken = dec.DirectToken
+					} else if dec.DirectEndpoint != nil {
+						item.DirectEndpoints = dec.DirectEndpoint.Candidates
+						item.DirectToken = dec.DirectEndpoint.DirectToken
 					}
 				}
 				s.mu.Unlock()
@@ -323,6 +333,15 @@ func (s *DaemonSession) updateTrustedPeers(devices []PeerSummary) {
 	}
 }
 
+func (s *DaemonSession) ForceReconnect() {
+	s.mu.Lock()
+	c := s.conn
+	s.mu.Unlock()
+	if c != nil {
+		_ = c.CloseNow()
+	}
+}
+
 func (s *DaemonSession) isTrustedPeer(deviceID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -341,7 +360,7 @@ func (s *DaemonSession) handleInboundRelayDownload(transferID, relayPath, relayT
 		return
 	}
 	go func() {
-		if _, err := DownloadFromHubRelay(
+		savedPath, err := DownloadFromHubRelay(
 			s.HubBaseURL,
 			relayPath,
 			relayToken,
@@ -350,9 +369,12 @@ func (s *DaemonSession) handleInboundRelayDownload(transferID, relayPath, relayT
 			inItem.ByteSize,
 			inItem.SHA256Hex,
 			inItem.DestDir,
-		); err == nil {
-			NotifyDesktop("File Received (Relay)", fmt.Sprintf("%s saved to Downloads/AirBridge", inItem.FileName))
+		)
+		if err != nil {
+			NotifyDesktop("Receive Failed", fmt.Sprintf("%s: %v", inItem.FileName, err))
+			return
 		}
+		NotifyDesktopFile("File Received", fmt.Sprintf("%s saved to %s", inItem.FileName, inItem.DestDir), savedPath)
 	}()
 }
 
