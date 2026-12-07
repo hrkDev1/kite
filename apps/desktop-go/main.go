@@ -44,9 +44,17 @@ func newRootCmd() *cobra.Command {
 				if len(args) == 0 {
 					return fmt.Errorf("--send-to requires at least one file path")
 				}
+				absFiles := make([]string, 0, len(args))
+				for _, p := range args {
+					if abs, err := filepath.Abs(p); err == nil {
+						absFiles = append(absFiles, abs)
+					} else {
+						absFiles = append(absFiles, p)
+					}
+				}
 				return internal.SendViaRunningDaemonProfile(opts.profile, internal.SendCommand{
 					RecipientID: opts.sendTo,
-					FilePaths:   args,
+					FilePaths:   absFiles,
 				})
 			}
 
@@ -182,9 +190,17 @@ func newSendCmd(opts *globalOpts) *cobra.Command {
 			} else {
 				target = internal.ResolvePeerID(opts.profile, target)
 			}
+			absFiles := make([]string, 0, len(files))
+			for _, p := range files {
+				if abs, err := filepath.Abs(p); err == nil {
+					absFiles = append(absFiles, abs)
+				} else {
+					absFiles = append(absFiles, p)
+				}
+			}
 			return internal.SendViaRunningDaemonProfile(opts.profile, internal.SendCommand{
 				RecipientID: target,
-				FilePaths:   files,
+				FilePaths:   absFiles,
 			})
 		},
 	}
