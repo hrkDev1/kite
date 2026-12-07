@@ -14,7 +14,7 @@ A self-hosted , local-network file -sharing ecosystem inspired by airdrop,kite p
 
 ### Linux Desktop Client (`kite`)
 ```
-curl -fsSL [https://raw.githubusercontent.com/hrkDev1/kite/main/scripts/install-release.sh](https://raw.githubusercontent.com/hrkDev1/kite/main/scripts/install-release.sh) | bash
+curl -fsSL https://raw.githubusercontent.com/hrkDev1/kite/main/scripts/install-release.sh | bash
 ```
 
 Reload your shell for path changes to take effort :
