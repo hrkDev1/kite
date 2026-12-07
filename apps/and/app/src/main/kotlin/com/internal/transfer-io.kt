@@ -269,3 +269,137 @@ fun listReceivedFiles(context: Context): List<ReceivedFileItem> {
             }
     return out
 }
+
+fun listAndroidSharedDirectory(context: Context, rawPath: String): RemoteListDirResult {
+    val clean = rawPath.trim().trim('/')
+    if (Environment.isExternalStorageManager()) {
+        val root = Environment.getExternalStorageDirectory()
+        val target = if (clean.isEmpty()) root else java.io.File(root, clean)
+        val rootCanonical = runCatching { root.canonicalPath }.getOrNull()
+        val targetCanonical = runCatching { target.canonicalPath }.getOrNull()
+        if (rootCanonical == null || targetCanonical == null ||
+            (targetCanonical != rootCanonical && !targetCanonical.startsWith("$rootCanonical/"))
+        ) {
+            return RemoteListDirResult(clean, emptyList(), "access denied")
+        }
+        if (!target.exists() || !target.isDirectory) {
+            return RemoteListDirResult(clean, emptyList(), "not a directory")
+        }
+        val items = target.listFiles()?.toList().orEmpty()
+            .filter { !it.name.startsWith(".") }
+            .sortedWith(compareBy<java.io.File>({ !it.isDirectory }, { it.name.lowercase() }))
+            .map { f ->
+                RemoteDirEntry(
+                    name = f.name,
+                    isDir = f.isDirectory,
+                    byteSize = if (f.isDirectory) 0L else f.length(),
+                    modifiedUnix = f.lastModified() / 1000L,
+                )
+            }
+        return RemoteListDirResult(clean, items)
+    }
+
+    if (clean.isEmpty()) {
+        val now = System.currentTimeMillis() / 1000L
+        return RemoteListDirResult(
+            path = "",
+            entries = listOf(
+                RemoteDirEntry("Downloads", true, 0L, now),
+                RemoteDirEntry("Pictures", true, 0L, now),
+                RemoteDirEntry("Documents", true, 0L, now),
+            ),
+        )
+    }
+
+    val top = clean.substringBefore('/')
+    val collectionUri = when (top) {
+        "Downloads" -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        "Pictures" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        "Documents" -> MediaStore.Files.getContentUri("external")
+        else -> return RemoteListDirResult(clean, emptyList(), "Unknown folder: $top")
+    }
+
+    val entries = mutableListOf<RemoteDirEntry>()
+    val projection = arrayOf(
+        MediaStore.MediaColumns.DISPLAY_NAME,
+        MediaStore.MediaColumns.SIZE,
+        MediaStore.MediaColumns.DATE_MODIFIED,
+    )
+    val selection = if (top == "Documents") {
+        "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+    } else {
+        null
+    }
+    val selectionArgs = if (top == "Documents") arrayOf("Documents/%") else null
+
+    runCatching {
+        context.contentResolver.query(
+            collectionUri,
+            projection,
+            selection,
+            selectionArgs,
+            "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+        )?.use { cursor ->
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+            val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+            val modCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED)
+            val seen = HashSet<String>()
+            while (cursor.moveToNext() && entries.size < 200) {
+                val name = cursor.getString(nameCol) ?: continue
+                if (seen.add(name)) {
+                    entries += RemoteDirEntry(
+                        name = name,
+                        isDir = false,
+                        byteSize = cursor.getLong(sizeCol),
+                        modifiedUnix = cursor.getLong(modCol),
+                    )
+                }
+            }
+        }
+    }.onFailure { err ->
+        return RemoteListDirResult(clean, emptyList(), err.message ?: "Query failed")
+    }
+
+    return RemoteListDirResult(clean, entries)
+}
+
+fun resolveAndroidSharedUri(context: Context, rawPath: String): Uri? {
+    val clean = rawPath.trim().trim('/')
+    if (clean.isEmpty()) return null
+    if (Environment.isExternalStorageManager()) {
+        val root = Environment.getExternalStorageDirectory()
+        val target = java.io.File(root, clean)
+        val rootCanonical = runCatching { root.canonicalPath }.getOrNull()
+        val targetCanonical = runCatching { target.canonicalPath }.getOrNull()
+        if (rootCanonical != null && targetCanonical != null &&
+            targetCanonical.startsWith("$rootCanonical/") && target.isFile
+        ) {
+            return Uri.fromFile(target)
+        }
+        return null
+    }
+    val top = clean.substringBefore('/')
+    val fileName = clean.substringAfter('/', "")
+    if (fileName.isEmpty()) return null
+
+    val collectionUri = when (top) {
+        "Downloads" -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        "Pictures" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        "Documents" -> MediaStore.Files.getContentUri("external")
+        else -> return null
+    }
+
+    context.contentResolver.query(
+        collectionUri,
+        arrayOf(MediaStore.MediaColumns._ID),
+        "${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
+        arrayOf(fileName),
+        "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+    )?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
+            return Uri.withAppendedPath(collectionUri, id.toString())
+        }
+    }
+    return null
+}

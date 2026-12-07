@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -25,12 +27,15 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val sharedUrisState = mutableStateListOf<Uri>()
 
-    private val notifPermLauncher =
-            registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private val multiPermLauncher =
+            registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {}
+
+    private var hasAllFilesAccess by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestNotificationPermissionIfNeeded()
+        hasAllFilesAccess = Environment.isExternalStorageManager()
+        requestRequiredPermissions()
         extractSharedUris(intent)
         startForegroundService(Intent(this, AirBridgeService::class.java))
 
@@ -58,9 +63,34 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         initialAutoAcceptIds = loadAutoAcceptPeers(this),
+                    hasAllFilesAccess = hasAllFilesAccess,
+                    onRequestAllFilesAccess = {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                        runCatching { startActivity(intent) }
+                    }
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        hasAllFilesAccess = Environment.isExternalStorageManager()
+        startForegroundService(
+            Intent(this, AirBridgeService::class.java)
+                .putExtra(AirBridgeService.EXTRA_FOREGROUND, true)
+        )
+    }
+
+    override fun onStop() {
+        super.onStop()
+        startService(
+            Intent(this, AirBridgeService::class.java)
+                .putExtra(AirBridgeService.EXTRA_FOREGROUND, false)
+        )
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -83,14 +113,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun requestNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        ContextCompat.checkSelfPermission(
-                                this,
-                                Manifest.permission.POST_NOTIFICATIONS
-                        ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    private fun requestRequiredPermissions() {
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            listOf(
+                Manifest.permission.POST_NOTIFICATIONS,
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_AUDIO,
+            ).forEach { perm ->
+                if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) {
+                    needed.add(perm)
+                }
+            }
+        }
+        if (needed.isNotEmpty()) {
+            multiPermLauncher.launch(needed.toTypedArray())
         }
     }
 }
@@ -102,6 +140,8 @@ private fun AirBridgeScreen(
         onToggleAutoAccept: (String, Boolean) -> Unit,
         onSendSharedToPeer: (String) -> Unit,
         initialAutoAcceptIds: Set<String>,
+        hasAllFilesAccess: Boolean,
+        onRequestAllFilesAccess: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
@@ -161,6 +201,13 @@ private fun AirBridgeScreen(
                 }
             }
             Text(status, style = MaterialTheme.typography.bodyMedium)
+
+            if (!hasAllFilesAccess) {
+                OutlinedButton(
+                        onClick = onRequestAllFilesAccess,
+                        modifier = Modifier.fillMaxWidth()
+                ) { Text("Grant Full Storage Access (share all folders)") }
+            }
 
             if (activeTab == "peers") {
                 if (isTrusted) {
@@ -249,7 +296,10 @@ private fun AirBridgeScreen(
                                                 verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             OutlinedButton(
-                                                    onClick = { browsingPeer = peer }
+                                                    onClick = {
+                                                        browsingPeer = peer
+                                                        activeTab = "browse"
+                                                    }
                                             ) { Text("Files") }
                                             Button(
                                                     onClick = {
@@ -295,6 +345,149 @@ private fun AirBridgeScreen(
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(item.name, style = MaterialTheme.typography.titleSmall)
                                 Text("${item.sizeBytes} bytes", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            } else if (activeTab == "browse" && browsingPeer != null) {
+                val targetBrowsePeer = browsingPeer!!
+                var currentPath by remember(targetBrowsePeer.id) { mutableStateOf("") }
+                var entries by remember(targetBrowsePeer.id) { mutableStateOf<List<RemoteDirEntry>>(emptyList()) }
+                var browseError by remember(targetBrowsePeer.id) { mutableStateOf<String?>(null) }
+                var loading by remember(targetBrowsePeer.id) { mutableStateOf(true) }
+                var refreshSeq by remember(targetBrowsePeer.id) { mutableIntStateOf(0) }
+                var pullingName by remember(targetBrowsePeer.id) { mutableStateOf<String?>(null) }
+                var searchQuery by remember(targetBrowsePeer.id, currentPath) { mutableStateOf("") }
+
+                LaunchedEffect(targetBrowsePeer.id, currentPath, refreshSeq) {
+                    loading = true
+                    browseError = null
+                    val res = AirBridgeService.browseRemoteDir(
+                            peerId = targetBrowsePeer.id,
+                            path = currentPath,
+                            forceRefresh = refreshSeq > 0,
+                    )
+                    entries = res.entries
+                    browseError = res.error
+                    loading = false
+                }
+
+                Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                                "${targetBrowsePeer.displayName} · Explorer",
+                                style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                                if (currentPath.isEmpty()) "/ (Home)" else "/$currentPath",
+                                style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (currentPath.isNotEmpty()) {
+                            OutlinedButton(
+                                    onClick = {
+                                        currentPath = currentPath.substringBeforeLast('/', "")
+                                        refreshSeq = 0
+                                    }
+                            ) { Text("Up") }
+                        }
+                        OutlinedButton(
+                                enabled = !loading,
+                                onClick = { refreshSeq++ }
+                        ) { Text("Refresh") }
+                        TextButton(
+                                onClick = {
+                                    browsingPeer = null
+                                    activeTab = "peers"
+                                }
+                        ) { Text("Done") }
+                    }
+                }
+
+                if (pullingName != null) {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                                "Downloading & opening ${pullingName}...",
+                                modifier = Modifier.padding(12.dp),
+                                style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        label = { Text("Search in this folder") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                )
+
+                val filteredEntries =
+                        remember(entries, searchQuery) {
+                            val q = searchQuery.trim()
+                            if (q.isEmpty()) entries
+                            else entries.filter { it.name.contains(q, ignoreCase = true) }
+                        }
+
+                if (loading) {
+                    Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                } else if (browseError != null) {
+                    Text(
+                            browseError!!,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodyMedium
+                    )
+                } else if (filteredEntries.isEmpty()) {
+                    Text("(no matching files)", style = MaterialTheme.typography.bodyMedium)
+                } else {
+                    LazyColumn(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(filteredEntries, key = { "${it.isDir}:${it.name}" }) { entry ->
+                            Card(
+                                    onClick = {
+                                        val nextRel = if (currentPath.isEmpty()) entry.name else "$currentPath/${entry.name}"
+                                        if (entry.isDir) {
+                                            currentPath = nextRel
+                                            refreshSeq = 0
+                                        } else {
+                                            pullingName = entry.name
+                                            AirBridgeService.pullRemoteFile(targetBrowsePeer.id, nextRel, openAfterDownload = true)
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                        modifier = Modifier.padding(14.dp).fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                                if (entry.isDir) "📁 ${entry.name}" else "📄 ${entry.name}",
+                                                style = MaterialTheme.typography.titleSmall
+                                        )
+                                        Text(
+                                                if (entry.isDir) "Folder" else formatFileSize(entry.byteSize),
+                                                style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                    Text(
+                                            if (entry.isDir) "Open" else "Download & Open",
+                                            style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
                             }
                         }
                     }
@@ -385,6 +578,7 @@ private fun AirBridgeScreen(
         var busy by remember { mutableStateOf(false) }
         var scanning by remember { mutableStateOf(true) }
         var availableHubs by remember { mutableStateOf<List<AvailableHub>>(emptyList()) }
+        val tailscaleIp = remember { detectTailscaleLocalIp() }
 
         LaunchedEffect(Unit) {
             scanning = true
@@ -397,6 +591,11 @@ private fun AirBridgeScreen(
                 title = { Text(if (createNew) "Create Network" else "Join Network") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                                if (tailscaleIp != null) "Tailscale VPN active ($tailscaleIp)"
+                                else "LAN mDNS · or enter Tailscale IP / MagicDNS",
+                                style = MaterialTheme.typography.labelSmall
+                        )
                         Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -462,12 +661,39 @@ private fun AirBridgeScreen(
                                     singleLine = true
                             )
                         }
-                        OutlinedTextField(
-                                value = netHostInput,
-                                onValueChange = { netHostInput = it },
-                                label = { Text("Hub IP / Subnet (auto-filled or manual)") },
-                                singleLine = true
-                        )
+                        Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                    value = netHostInput,
+                                    onValueChange = { netHostInput = it },
+                                    label = { Text("Hub IP / Tailscale / MagicDNS") },
+                                    placeholder = { Text("100.x.y.z or laptop.ts.net") },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                    enabled = !busy && netHostInput.isNotBlank(),
+                                    onClick = {
+                                        busy = true
+                                        netError = null
+                                        scope.launch {
+                                            val probed = probeManualHub(
+                                                    netHostInput,
+                                                    netPortInput.toIntOrNull() ?: 5678
+                                            )
+                                            busy = false
+                                            if (probed == null) {
+                                                netError = "No AirBridge hub reachable at $netHostInput"
+                                            } else {
+                                                netNameInput = probed.name
+                                                createNew = !probed.claimed
+                                            }
+                                        }
+                                    }
+                            ) { Text("Probe") }
+                        }
                         OutlinedTextField(
                                 value = netPortInput,
                                 onValueChange = { netPortInput = it.filter(Char::isDigit) },
@@ -529,107 +755,14 @@ private fun AirBridgeScreen(
                 }
         )
     }
+}
 
-    val targetBrowsePeer = browsingPeer
-    if (targetBrowsePeer != null) {
-        var currentPath by remember(targetBrowsePeer.id) { mutableStateOf("") }
-        var entries by remember(targetBrowsePeer.id) { mutableStateOf<List<RemoteDirEntry>>(emptyList()) }
-        var browseError by remember(targetBrowsePeer.id) { mutableStateOf<String?>(null) }
-        var loading by remember(targetBrowsePeer.id) { mutableStateOf(true) }
-        var refreshSeq by remember(targetBrowsePeer.id) { mutableIntStateOf(0) }
-
-        LaunchedEffect(targetBrowsePeer.id, currentPath, refreshSeq) {
-            loading = true
-            browseError = null
-            val res = AirBridgeService.browseRemoteDir(
-                    peerId = targetBrowsePeer.id,
-                    path = currentPath,
-                    forceRefresh = refreshSeq > 0,
-            )
-            entries = res.entries
-            browseError = res.error
-            loading = false
-        }
-
-        AlertDialog(
-                onDismissRequest = { browsingPeer = null },
-                title = { Text("${targetBrowsePeer.displayName} Files") },
-                text = {
-                    Column(
-                            modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                    if (currentPath.isEmpty()) "/ (Home)" else "/$currentPath",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    modifier = Modifier.weight(1f)
-                            )
-                            if (currentPath.isNotEmpty()) {
-                                TextButton(
-                                        onClick = {
-                                            currentPath = currentPath.substringBeforeLast('/', "")
-                                            refreshSeq = 0
-                                        }
-                                ) { Text("Up") }
-                            }
-                            TextButton(
-                                    enabled = !loading,
-                                    onClick = { refreshSeq++ }
-                            ) { Text("Refresh") }
-                        }
-
-                        if (loading) {
-                            Text("Loading...", style = MaterialTheme.typography.bodySmall)
-                        } else if (browseError != null) {
-                            Text(browseError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                        } else if (entries.isEmpty()) {
-                            Text("(empty folder)", style = MaterialTheme.typography.bodySmall)
-                        } else {
-                            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                items(entries, key = { "${it.isDir}:${it.name}" }) { entry ->
-                                    Card(
-                                            onClick = {
-                                                val nextRel = if (currentPath.isEmpty()) entry.name else "$currentPath/${entry.name}"
-                                                if (entry.isDir) {
-                                                    currentPath = nextRel
-                                                    refreshSeq = 0
-                                                } else {
-                                                    AirBridgeService.pullRemoteFile(targetBrowsePeer.id, nextRel)
-                                                }
-                                            },
-                                            modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(
-                                                modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                    if (entry.isDir) "[DIR] ${entry.name}" else entry.name,
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    modifier = Modifier.weight(1f)
-                                            )
-                                            if (!entry.isDir) {
-                                                Text(
-                                                        "${entry.byteSize} B",
-                                                        style = MaterialTheme.typography.bodySmall
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = { browsingPeer = null }) { Text("Close") }
-                }
-        )
-    }
+private fun formatFileSize(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024) return "%.1f KB".format(kb)
+    val mb = kb / 1024.0
+    if (mb < 1024) return "%.1f MB".format(mb)
+    val gb = mb / 1024.0
+    return "%.2f GB".format(gb)
 }

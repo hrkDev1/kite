@@ -78,6 +78,20 @@ suspend fun discoverHubOnce(
     }
 }
 
+fun detectTailscaleLocalIp(): String? =
+    runCatching {
+        java.net.NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .asSequence()
+            .filter { it.isUp && !it.isLoopback }
+            .flatMap { it.inetAddresses.toList().asSequence() }
+            .filterIsInstance<java.net.Inet4Address>()
+            .mapNotNull { it.hostAddress }
+            .firstOrNull { ip ->
+                val parts = ip.split('.').mapNotNull(String::toIntOrNull)
+                parts.size == 4 && parts[0] == 100 && parts[1] in 64..127
+            }
+    }.getOrNull()
+
 suspend fun discoverAllHubs(
     context: Context,
     serviceType: String = "_airbridge._tcp.",

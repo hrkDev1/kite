@@ -340,6 +340,54 @@ class SessionClient(
                 pendingBrowse.remove(reqId)?.complete(RemoteListDirResult(path, entries, err))
             }
 
+            "list_dir_request" -> {
+                data ?: return
+                val reqId = data.optString("request_id", "")
+                val requesterId = data.optString("requester_id", "")
+                val path = data.optString("path", "")
+                scope.launch {
+                    val result = if (!trustedPeers.containsKey(requesterId)) {
+                        RemoteListDirResult(path, emptyList(), "unauthorized")
+                    } else {
+                        listAndroidSharedDirectory(context, path)
+                    }
+                    val entriesArr = JSONArray()
+                    result.entries.forEach { e ->
+                        entriesArr.put(
+                            JSONObject().apply {
+                                put("name", e.name)
+                                put("is_dir", e.isDir)
+                                put("byte_size", e.byteSize)
+                                put("modified_unix", e.modifiedUnix)
+                            }
+                        )
+                    }
+                    sendEnvelope(
+                        ws,
+                        "list_dir_response",
+                        JSONObject().apply {
+                            put("request_id", reqId)
+                            put("requester_id", requesterId)
+                            put("target_device_id", identity.deviceId.toString())
+                            put("path", result.path)
+                            put("entries", entriesArr)
+                            if (result.error != null) put("error", result.error)
+                        }
+                    )
+                }
+            }
+
+            "pull_file_request" -> {
+                data ?: return
+                val requesterId = data.optString("requester_id", "")
+                val path = data.optString("path", "")
+                if (!trustedPeers.containsKey(requesterId)) return
+                scope.launch {
+                    val uri = resolveAndroidSharedUri(context, path) ?: return@launch
+                    queueOutboundUri(requesterId, uri)
+                }
+            }
+
             "transfer_ready" -> {
                 data ?: return
                 val transferId = data.getString("transfer_id")

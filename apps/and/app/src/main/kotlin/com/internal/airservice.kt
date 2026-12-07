@@ -36,6 +36,8 @@ class AirBridgeService : Service() {
 
     @Volatile private var disconnectSignal: CompletableDeferred<Unit>? = null
 
+    @Volatile private var resumeSignal: CompletableDeferred<Unit>? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -52,6 +54,12 @@ class AirBridgeService : Service() {
 
         val newInvite = intent?.getStringExtra(EXTRA_INVITE_TOKEN)?.takeIf { it.isNotBlank() }
         val forceReconnect = intent?.getBooleanExtra(EXTRA_RECONNECT, false) == true
+        if (intent?.hasExtra(EXTRA_FOREGROUND) == true) {
+            isAppForeground = intent.getBooleanExtra(EXTRA_FOREGROUND, false)
+            if (isAppForeground) {
+                resumeSignal?.complete(Unit)
+            }
+        }
         if (newInvite != null) {
             pendingInviteToken = newInvite
             logEvent("Queued invite/passcode for reconnect")
@@ -62,6 +70,7 @@ class AirBridgeService : Service() {
             manualReconnectRequested = true
             sessionClient?.disconnect()
             disconnectSignal?.complete(Unit)
+            resumeSignal?.complete(Unit)
         }
 
         if (loopJob == null || loopJob?.isActive != true) {
@@ -106,6 +115,9 @@ class AirBridgeService : Service() {
                                     uri,
                                     fileName
                             )
+                            if (pendingOpenOnSave.remove(fileName)) {
+                                openDownloadedUri(this, uri, fileName)
+                            }
                         },
                         onFileSent = { fileName, route ->
                             logEvent("Sent: $fileName via $route")
@@ -126,6 +138,7 @@ class AirBridgeService : Service() {
         loopJob =
                 serviceScope.launch {
                     var backoffMs = 1_000L
+                    var backgroundFailures = 0
 
                     while (isActive) {
                         manualReconnectRequested = false
@@ -165,17 +178,34 @@ class AirBridgeService : Service() {
 
                             // Suspend cleanly until WebSocket closes or a new pair/settings event arrives
                             signal.await()
-                            if (manualReconnectRequested) {
+                            if (manualReconnectRequested || isTrusted.value) {
+                                backoffMs = 1_000L
+                                backgroundFailures = 0
+                                if (manualReconnectRequested) continue
+                            }
+                        } else {
+                            statusText.value = "No hub found, retrying..."
+                        }
+
+                        if (!isAppForeground) {
+                            backgroundFailures++
+                            if (backgroundFailures >= 5) {
+                                statusText.value = "Paused after 5 retries (open app to retry)"
+                                logEvent("Background search paused after 5 attempts; waiting for app reopen")
+                                val waiter = CompletableDeferred<Unit>()
+                                resumeSignal = waiter
+                                waiter.await()
+                                resumeSignal = null
+                                backgroundFailures = 0
                                 backoffMs = 1_000L
                                 continue
                             }
-                            delay(backoffMs)
-                            backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
                         } else {
-                            statusText.value = "No hub found, retrying..."
-                            delay(backoffMs)
-                            backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
+                            backgroundFailures = 0
                         }
+
+                        delay(backoffMs)
+                        backoffMs = (backoffMs * 2).coerceAtMost(15_000L)
                     }
                 }
     }
@@ -254,6 +284,9 @@ class AirBridgeService : Service() {
         const val NOTIFICATION_ID = 4101
         const val EXTRA_INVITE_TOKEN = "invite_token"
         const val EXTRA_RECONNECT = "com.hck.kite.EXTRA_RECONNECT"
+        const val EXTRA_FOREGROUND = "com.hck.kite.EXTRA_FOREGROUND"
+
+        @Volatile private var isAppForeground = true
 
         val livePeers = MutableStateFlow<List<PeerInfo>>(emptyList())
         val statusText = MutableStateFlow("Starting AirBridge...")
@@ -278,6 +311,20 @@ class AirBridgeService : Service() {
         )
 
         private val browseCache = java.util.concurrent.ConcurrentHashMap<String, CachedDir>()
+        private val pendingOpenOnSave = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        private fun openDownloadedUri(context: Context, uri: Uri, fileName: String) {
+            val openIntent =
+                    Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mimeTypeForFileName(fileName))
+                        addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                        Intent.FLAG_ACTIVITY_NEW_TASK
+                        )
+                    }
+            runCatching { context.startActivity(openIntent) }
+                    .onFailure { err -> logEvent("Open failed for $fileName: ${err.message}") }
+        }
 
         suspend fun browseRemoteDir(
             peerId: String,
@@ -303,8 +350,12 @@ class AirBridgeService : Service() {
             return res
         }
 
-        fun pullRemoteFile(peerId: String, relPath: String) {
+        fun pullRemoteFile(peerId: String, relPath: String, openAfterDownload: Boolean = true) {
             val clean = relPath.trim('/')
+            val baseName = clean.substringAfterLast('/')
+            if (openAfterDownload && baseName.isNotEmpty()) {
+                pendingOpenOnSave.add(baseName)
+            }
             logEvent("Pulling remote file: $clean")
             activeInstance?.sessionClient?.pullRemoteFile(peerId, clean)
         }
@@ -427,25 +478,42 @@ data class AvailableHub(
 suspend fun scanAvailableHubs(context: Context): List<AvailableHub> =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             val discovered = discoverAllHubs(context, timeoutMs = 2500L)
+            val settings = loadAndroidSettings(context)
+            val candidates = linkedMapOf<String, Pair<String, String>>()
+            discovered.forEach { h -> candidates[h.httpBaseUrl] = h.instanceName to h.httpBaseUrl }
+            if (settings.hubUrl.isNotBlank()) {
+                buildManualHubEndpoints(settings.hubUrl, settings.hubPort)?.let { m ->
+                    candidates.putIfAbsent(m.httpBaseUrl, m.instanceName to m.httpBaseUrl)
+                }
+            }
+            // Also probe saved networks (including Tailscale IPs / MagicDNS)
+            loadSavedNetworks(context).forEach { saved ->
+                buildManualHubEndpoints(saved.hubUrl, saved.hubPort)?.let { m ->
+                    candidates.putIfAbsent(m.httpBaseUrl, saved.name to m.httpBaseUrl)
+                }
+            }
+
             val client = okhttp3.OkHttpClient.Builder()
                     .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
                     .readTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
                     .build()
 
-            discovered.map { hub ->
-                val uri = runCatching { java.net.URI(hub.httpBaseUrl) }.getOrNull()
-                val host = uri?.host ?: hub.httpBaseUrl
+            candidates.values.mapNotNull { (fallbackName, baseUrl) ->
+                val uri = runCatching { java.net.URI(baseUrl) }.getOrNull()
+                val host = uri?.host ?: baseUrl
                 val port = if (uri != null && uri.port > 0) uri.port else 5678
-                var name = hub.instanceName
+                var name = fallbackName
                 var claimed = false
+                var reachable = false
 
                 runCatching {
                     val req = okhttp3.Request.Builder()
-                            .url("${hub.httpBaseUrl}/network")
+                            .url("$baseUrl/network")
                             .get()
                             .build()
                     client.newCall(req).execute().use { resp ->
                         if (resp.isSuccessful) {
+                            reachable = true
                             val obj = org.json.JSONObject(resp.body.string())
                             val remoteName = obj.optString("network_name", "").trim()
                             if (remoteName.isNotEmpty()) name = remoteName
@@ -454,12 +522,48 @@ suspend fun scanAvailableHubs(context: Context): List<AvailableHub> =
                     }
                 }
 
+                if (!reachable && discovered.none { it.httpBaseUrl == baseUrl }) {
+                    return@mapNotNull null
+                }
+
                 AvailableHub(
                         name = name,
                         host = host,
                         port = port,
-                        httpBaseUrl = hub.httpBaseUrl,
+                        httpBaseUrl = baseUrl,
                         claimed = claimed,
                 )
             }
+        }
+
+suspend fun probeManualHub(hubUrl: String, hubPort: Int): AvailableHub? =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val target = buildManualHubEndpoints(hubUrl, hubPort) ?: return@withContext null
+            val uri = runCatching { java.net.URI(target.httpBaseUrl) }.getOrNull()
+            val host = uri?.host ?: hubUrl.trim()
+            val port = if (uri != null && uri.port > 0) uri.port else hubPort
+            val client = okhttp3.OkHttpClient.Builder()
+                    .connectTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+
+            runCatching {
+                val req = okhttp3.Request.Builder()
+                        .url("${target.httpBaseUrl}/network")
+                        .get()
+                        .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@runCatching null
+                    val obj = org.json.JSONObject(resp.body.string())
+                    val remoteName = obj.optString("network_name", host).trim().ifEmpty { host }
+                    val claimed = obj.optBoolean("claimed", false)
+                    AvailableHub(
+                            name = remoteName,
+                            host = host,
+                            port = port,
+                            httpBaseUrl = target.httpBaseUrl,
+                            claimed = claimed,
+                    )
+                }
+            }.getOrNull()
         }
