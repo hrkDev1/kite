@@ -11,8 +11,6 @@ const (
 	blockEnd   = "# <<< airbridge <<<"
 )
 
-// EnsureShellIntegration installs bash and fish completion blocks (for `kite`
-// and `send <TAB>` peer+file completion) into the user's shell rc files.
 func EnsureShellIntegration() error {
 	home, err := os.UserHomeDir()
 	if err != nil {

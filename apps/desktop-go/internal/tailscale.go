@@ -26,7 +26,6 @@ type TailscaleHubCandidate struct {
 	Claimed     bool
 }
 
-// DetectTailscaleIP returns the local 100.64.0.0/10 Tailscale IPv4 address if present.
 func DetectTailscaleIP() string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -54,8 +53,6 @@ func DetectTailscaleIP() string {
 	return ""
 }
 
-// DiscoverTailscaleHubs queries `tailscale status --json` and probes online peers on port 5678
-// (or custom port) to find active AirBridge hubs over Tailscale.
 func DiscoverTailscaleHubs(ctx context.Context, port int) ([]TailscaleHubCandidate, error) {
 	if port <= 0 {
 		port = 5678
@@ -111,7 +108,6 @@ func DiscoverTailscaleHubs(ctx context.Context, port int) ([]TailscaleHubCandida
 		})
 	}
 
-	// Probe online Tailscale peers in parallel for AirBridge hub /network endpoint
 	client := &http.Client{Timeout: 1200 * time.Millisecond}
 	var wg sync.WaitGroup
 	for i := range candidates {
@@ -148,8 +144,6 @@ func DiscoverTailscaleHubs(ctx context.Context, port int) ([]TailscaleHubCandida
 	return candidates, nil
 }
 
-// ConnectTailscaleInteractive scans Tailscale peers for AirBridge hubs (or accepts
-// a peer name / IP) and configures desktop-go to connect over Tailscale.
 func ConnectTailscaleInteractive(
 	ctx context.Context,
 	profile, peerQuery, passcode, networkName string,

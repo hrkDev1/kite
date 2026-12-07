@@ -19,16 +19,12 @@ pub struct DirectEndpoint {
 }
 
 
-/// Metadata for a single directory entry returned during remote file browsing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirEntry {
-    /// Entry base name.
+    
     pub name: String,
-    /// Whether this entry is a directory.
     pub is_dir: bool,
-    /// File size in bytes (0 for directories).
     pub byte_size: u64,
-    /// Last modification timestamp in Unix seconds.
     pub modified_unix: i64,
 }
 
@@ -96,40 +92,26 @@ pub enum ControlMessage {
     },
     Ping,
     Pong,
-    /// Request to list a directory on a remote trusted peer.
+    
     ListDirRequest {
-        /// Correlation identifier for the response.
         request_id: String,
-        /// Requesting device identifier.
         requester_id: DeviceId,
-        /// Target peer device identifier.
         target_device_id: DeviceId,
-        /// Relative path under the target's shared root.
         path: String,
     },
-    /// Directory listing response from a remote peer.
     ListDirResponse {
-        /// Correlation identifier matching [`ControlMessage::ListDirRequest`].
         request_id: String,
-        /// Requesting device identifier.
         requester_id: DeviceId,
-        /// Responding peer device identifier.
         target_device_id: DeviceId,
-        /// Normalized relative path that was listed.
         path: String,
-        /// Directory entries at `path`.
         entries: Vec<DirEntry>,
-        /// Optional error message if listing failed.
         #[serde(default)]
         error: Option<String>,
     },
-    /// Request a remote trusted peer to push a file back via transfer offer.
+
     PullFileRequest {
-        /// Requesting device identifier.
         requester_id: DeviceId,
-        /// Target peer device identifier holding the file.
         target_device_id: DeviceId,
-        /// Relative path under the target's shared root.
         path: String,
     },
 }

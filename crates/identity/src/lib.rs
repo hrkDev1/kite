@@ -1,5 +1,3 @@
-//! Cryptographic device identity, Ed25519 challenge-response authentication,
-//! one-time invite enrollment, and revocation for `AirBridge`.
 
 use std::path::Path;
 
@@ -71,20 +69,13 @@ impl LocalDeviceKeypair {
     }
 }
 
-/// Persisted public identity record stored by the `AirBridge` hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceIdentity {
-    /// Unique device identifier.
     pub device_id: DeviceId,
-    /// User-facing device name.
     pub display_name: String,
-    /// Client platform category.
     pub platform: DevicePlatform,
-    /// Hex-encoded 32-byte Ed25519 public key.
     pub public_key_hex: String,
-    /// Human-verifiable SHA-256 public key fingerprint.
     pub public_key_fingerprint: String,
-    /// Current trust authorization status.
     pub trust_state: TrustState,
 }
 
@@ -99,7 +90,6 @@ impl From<&DeviceIdentity> for DeviceSummary {
     }
 }
 
-/// Errors produced by identity, pairing, and signature verification operations.
 #[derive(Debug, Error)]
 pub enum IdentityError {
     #[error("invalid hex encoding: {0}")]
@@ -126,7 +116,6 @@ pub enum IdentityError {
     CorruptedRecord(String),
 }
 
-/// Derives a short human-readable SHA-256 fingerprint (first 16 bytes formatted in pairs).
 #[must_use]
 pub fn derive_fingerprint(public_key_bytes: &[u8; 32]) -> String {
     let digest = Sha256::digest(public_key_bytes);
@@ -137,7 +126,7 @@ pub fn derive_fingerprint(public_key_bytes: &[u8; 32]) -> String {
         .join(":")
 }
 
-/// Generates a fresh 32-byte cryptographically random challenge nonce.
+
 #[must_use]
 pub fn generate_nonce() -> [u8; 32] {
     let mut nonce = [0u8; 32];
@@ -211,10 +200,7 @@ pub struct SqliteIdentityStore {
 }
 
 impl SqliteIdentityStore {
-    /// Opens (or creates) the SQLite database at `path` and initializes required tables.
-    ///
-    /// # Errors
-    /// Returns [`IdentityError::Io`] or [`IdentityError::Storage`] on initialization failure.
+ 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, IdentityError> {
         let path_ref = path.as_ref();
         if let Some(parent) = path_ref.parent()
@@ -232,10 +218,6 @@ impl SqliteIdentityStore {
         Ok(store)
     }
 
-    /// Opens an in-memory SQLite database (useful for tests).
-    ///
-    /// # Errors
-    /// Returns [`IdentityError::Storage`] if schema creation fails.
     pub fn open_in_memory() -> Result<Self, IdentityError> {
         let conn = Connection::open_in_memory()?;
         let store = Self { conn };
@@ -277,10 +259,6 @@ impl SqliteIdentityStore {
         Ok(())
     }
 
-    /// Loads the persisted network name and reusable pairing passcode, if configured.
-    ///
-    /// # Errors
-    /// Returns [`IdentityError::Storage`] on SQLite failure.
     pub fn get_network_settings(&self) -> Result<Option<(String, String)>, IdentityError> {
         self.conn
             .query_row(
@@ -292,10 +270,6 @@ impl SqliteIdentityStore {
             .map_err(Into::into)
     }
 
-    /// Persists the network name and reusable pairing passcode in SQLite.
-    ///
-    /// # Errors
-    /// Returns [`IdentityError::Storage`] on SQLite failure.
     pub fn set_network_settings(
         &self,
         network_name: &str,
@@ -312,10 +286,6 @@ impl SqliteIdentityStore {
         Ok(())
     }
 
-    /// Loads the hub's persistent Ed25519 keypair, generating and saving one on first boot.
-    ///
-    /// # Errors
-    /// Returns [`IdentityError`] if reading, decoding, or inserting the keypair fails.
     pub fn load_or_create_hub_keypair(&self) -> Result<LocalDeviceKeypair, IdentityError> {
         let existing: Option<(String, String)> = self
             .conn
@@ -342,10 +312,6 @@ impl SqliteIdentityStore {
         Ok(generated)
     }
 
-    /// Generates and persists a single-use hex pairing token.
-    ///
-    /// # Errors
-    /// Returns [`IdentityError::Storage`] if the insert fails.
     pub fn issue_invite_token(&self) -> Result<String, IdentityError> {
         let mut raw = [0u8; 16];
         rand::rng().fill_bytes(&mut raw);
@@ -357,11 +323,6 @@ impl SqliteIdentityStore {
         Ok(token)
     }
 
-    /// Verifies a client's Ed25519 challenge-response signature and persists enrollment state
-    /// inside an atomic SQLite transaction.
-    ///
-    /// # Errors
-    /// Returns [`IdentityError`] on invalid crypto, key mismatch, revocation, or SQLite failure.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_and_enroll(
         &mut self,
@@ -387,11 +348,6 @@ impl SqliteIdentityStore {
         )
     }
 
-    /// Verifies an Ed25519 challenge signature and enrolls/updates the device,
-    /// accepting either a single-use SQLite invite token or the reusable hub passcode.
-    ///
-    /// # Errors
-    /// Returns [`IdentityError`] on invalid key/signature, bad invite/passcode, or revoked device.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_and_enroll_with_passcode(
         &mut self,
@@ -522,10 +478,6 @@ impl SqliteIdentityStore {
         Ok(identity)
     }
 
-    /// Manually promotes a [`TrustState::Pending`] device to [`TrustState::Trusted`].
-    ///
-    /// # Errors
-    /// Returns [`IdentityError::UnknownDevice`], [`IdentityError::Revoked`], or storage errors.
     pub fn approve(&self, device_id: DeviceId) -> Result<(), IdentityError> {
         let id_str = device_id.0.to_string();
         let current: Option<String> = self
@@ -552,10 +504,6 @@ impl SqliteIdentityStore {
         Ok(())
     }
 
-    /// Permanently revokes a device in SQLite.
-    ///
-    /// # Errors
-    /// Returns [`IdentityError::Storage`] on SQLite failure.
     pub fn revoke(&self, device_id: DeviceId) -> Result<bool, IdentityError> {
         let updated = self.conn.execute(
             "UPDATE devices SET trust_state = 'revoked', updated_at = unixepoch() WHERE device_id = ?1",
@@ -564,10 +512,6 @@ impl SqliteIdentityStore {
         Ok(updated > 0)
     }
 
-    /// Lists all enrolled/pending/revoked device records from SQLite.
-    ///
-    /// # Errors
-    /// Returns [`IdentityError`] if querying or parsing rows fails.
     pub fn list(&self) -> Result<Vec<DeviceIdentity>, IdentityError> {
         let mut stmt = self.conn.prepare(
             "SELECT device_id, display_name, platform, public_key_hex, public_key_fingerprint, trust_state

@@ -6,63 +6,41 @@ use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Default DNS-SD service type used by `AirBridge` nodes on the LAN.
 pub const DEFAULT_SERVICE_TYPE: &str = "_airbridge._tcp.local.";
 
-/// Metadata published in mDNS TXT records so clients can verify identity before connecting.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubAdvertisement {
-    /// Human-readable hub instance name (e.g., `"AirBridge Home Hub"`).
     pub instance_name: String,
-    /// TCP port where HTTP/WebSocket endpoints are listening.
     pub port: u16,
-    /// WebSocket endpoint path (e.g., `"/ws"`).
     pub ws_path: String,
-    /// Hub's SHA-256 Ed25519 public-key fingerprint for pre-connection pinning.
     pub fingerprint: String,
-    /// Wire protocol version string (e.g., `"1.0"`).
     pub protocol_version: String,
 }
 
-/// Resolved hub or peer endpoint discovered via local multicast DNS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredHub {
-    /// Full DNS-SD service instance name.
     pub fullname: String,
-    /// Friendly hub name.
     pub instance_name: String,
-    /// Resolved non-loopback LAN socket addresses.
     pub addresses: Vec<SocketAddr>,
-    /// WebSocket path extracted from TXT record (defaults to `"/ws"`).
     pub ws_path: String,
-    /// Advertised Ed25519 public-key fingerprint, if present.
     pub fingerprint: Option<String>,
-    /// Advertised protocol version, if present.
     pub protocol_version: Option<String>,
 }
 
-/// Errors emitted by the mDNS/DNS-SD discovery subsystem.
 #[derive(Debug, Error)]
 pub enum DiscoveryError {
-    /// Failed to initialize or communicate with the `mdns-sd` daemon.
     #[error("mDNS daemon error: {0}")]
     Mdns(#[from] mdns_sd::Error),
-    /// Configured service type or hostname did not conform to `.local.` DNS-SD rules.
     #[error("invalid DNS-SD service parameters: {0}")]
     InvalidService(String),
 }
 
-/// Active mDNS responder handle; unregisters the service cleanly when shut down.
 pub struct MdnsAdvertiser {
     daemon: ServiceDaemon,
     fullname: String,
 }
 
 impl MdnsAdvertiser {
-    /// Registers the hub on `_airbridge._tcp.local.` using automatic non-loopback LAN IP detection.
-    ///
-    /// # Errors
-    /// Returns [`DiscoveryError`] if the mDNS socket cannot bind or service metadata is invalid.
     pub fn start(service_type: &str, ad: &HubAdvertisement) -> Result<Self, DiscoveryError> {
         if !service_type.ends_with(".local.") {
             return Err(DiscoveryError::InvalidService(format!(
@@ -95,7 +73,6 @@ impl MdnsAdvertiser {
         Ok(Self { daemon, fullname })
     }
 
-    /// Sends an mDNS goodbye packet (`TTL=0`) and shuts down the background responder thread.
     pub fn shutdown(self) {
         if let Ok(receiver) = self.daemon.unregister(&self.fullname) {
             let _ = receiver.recv_timeout(Duration::from_millis(250));
@@ -104,10 +81,6 @@ impl MdnsAdvertiser {
     }
 }
 
-/// Performs a bounded, one-shot DNS-SD browse query (no continuous background polling).
-///
-/// # Errors
-/// Returns [`DiscoveryError`] if the mDNS daemon cannot be started.
 pub async fn browse_hubs_once(
     service_type: &str,
     scan_window: Duration,

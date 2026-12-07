@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// EnsureUserService writes, enables, and starts a systemd --user unit for the daemon.
-// Skips unit creation when invoked via `go run` (temporary build binary).
 func EnsureUserService(binaryPath, profile, hubWS string) error {
 	if strings.Contains(binaryPath, "go-build") || strings.HasPrefix(binaryPath, os.TempDir()) {
 		return fmt.Errorf("skipping systemd unit for temporary 'go run' binary (%s); build a persistent binary first", binaryPath)
@@ -74,8 +72,6 @@ WantedBy=default.target
 	return nil
 }
 
-// AutoPairOnStartup discovers (or uses explicitWS) on first run, requests a local
-// invite token, saves ClientConfig, and ensures the background user service is running.
 func AutoPairOnStartup(ctx context.Context, profile, explicitWS, binaryPath string) (*ClientConfig, string, error) {
 	cfgPath, err := DefaultConfigPath(profile)
 	if err != nil {
@@ -118,8 +114,6 @@ func AutoPairOnStartup(ctx context.Context, profile, explicitWS, binaryPath stri
 	return cfg, token, nil
 }
 
-// ShowConnectionAndPairNetwork displays the active/saved connections and pairs
-// with an additional hub network (auto-requesting an invite if inviteToken is empty).
 func ShowConnectionAndPairNetwork(ctx context.Context, profile, newHubWS, inviteToken string) (*ClientConfig, string, error) {
 	cfgPath, err := DefaultConfigPath(profile)
 	if err != nil {
@@ -174,7 +168,6 @@ func ShowConnectionAndPairNetwork(ctx context.Context, profile, newHubWS, invite
 	return next, token, nil
 }
 
-// PrintStatus prints the local identity, daemon IPC status, and saved networks.
 func PrintStatus(profile string) error {
 	idPath, err := ProfileIdentityPath(profile)
 	if err != nil {
@@ -213,8 +206,6 @@ func PrintStatus(profile string) error {
 	return nil
 }
 
-// CreateOrJoinNetworkInteractive lets the user scan/pick a hub or enter a subnet IP,
-// then create a new network (name + passcode) or join an existing one.
 func CreateOrJoinNetworkInteractive(
 	ctx context.Context,
 	profile, explicitWS, networkName, passcode string,
