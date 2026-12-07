@@ -46,11 +46,13 @@ type DaemonSession struct {
 	HubBaseURL  string
 	Profile     string
 
-	mu           sync.Mutex
-	conn         *websocket.Conn
-	trustedPeers map[string]bool
-	outbound     map[string]*PendingOutbound
-	inbound      map[string]*PendingInbound
+	mu            sync.Mutex
+	conn          *websocket.Conn
+	trustedPeers  map[string]bool
+	outbound      map[string]*PendingOutbound
+	inbound       map[string]*PendingInbound
+	pendingBrowse map[string]chan ListDirResponse
+	fileWaiters   map[string]chan string
 }
 
 func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken string) error {
@@ -182,14 +184,16 @@ func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken s
 			}
 			s.mu.Unlock()
 
-			go func(tid, fname string, done <-chan error) {
+			go func(tid, fname, dir string, done <-chan error) {
 				if err := <-done; err == nil {
 					s.mu.Lock()
 					delete(s.inbound, tid)
 					s.mu.Unlock()
-					NotifyDesktop("File Received", fmt.Sprintf("%s saved to Downloads/AirBridge", fname))
+					savedPath := filepath.Join(dir, sanitizeFileName(fname))
+					s.notifyFileReady(fname, savedPath)
+					NotifyDesktopFile("File Received", fmt.Sprintf("%s saved to %s", fname, dir), savedPath)
 				}
-			}(offer.TransferID, offer.FileName, ticket.DoneCh)
+			}(offer.TransferID, offer.FileName, destDir, ticket.DoneCh)
 
 			var directPayload any
 			if len(ticket.Endpoints) > 0 && ticket.Token != "" {
@@ -225,6 +229,59 @@ func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken s
 					}
 				}
 				s.mu.Unlock()
+			}
+
+		case "list_dir_request":
+			var req ListDirRequest
+			if err := json.Unmarshal(env.Payload.Data, &req); err != nil {
+				continue
+			}
+			resp := ListDirResponse{
+				RequestID:      req.RequestID,
+				RequesterID:    req.RequesterID,
+				TargetDeviceID: s.Keypair.DeviceID.String(),
+				Path:           req.Path,
+			}
+			if !s.isTrustedPeer(req.RequesterID) || BrowseDisabled(s.Profile) {
+				resp.Error = "unauthorized"
+			} else {
+				cleanRel, entries, err := ListSharedDirectory(BrowseRoot(s.Profile), req.Path)
+				if err != nil {
+					resp.Error = err.Error()
+				} else {
+					resp.Path = cleanRel
+					resp.Entries = entries
+				}
+			}
+			_ = s.sendMsg(ctx, conn, "list_dir_response", resp)
+
+		case "pull_file_request":
+			var req PullFileRequest
+			if err := json.Unmarshal(env.Payload.Data, &req); err != nil {
+				continue
+			}
+			if !s.isTrustedPeer(req.RequesterID) || BrowseDisabled(s.Profile) {
+				continue
+			}
+			_, absPath, err := ResolveSafePath(BrowseRoot(s.Profile), req.Path)
+			if err != nil {
+				continue
+			}
+			_ = s.QueueFileSend(ctx, req.RequesterID, absPath)
+
+		case "list_dir_response":
+			var resp ListDirResponse
+			if err := json.Unmarshal(env.Payload.Data, &resp); err != nil {
+				continue
+			}
+			s.mu.Lock()
+			ch := s.pendingBrowse[resp.RequestID]
+			if ch != nil {
+				delete(s.pendingBrowse, resp.RequestID)
+			}
+			s.mu.Unlock()
+			if ch != nil {
+				ch <- resp
 			}
 
 		case "transfer_ready":
@@ -391,4 +448,100 @@ func (s *DaemonSession) sendMsg(ctx context.Context, conn *websocket.Conn, msgTy
 		env.Payload.Data = raw
 	}
 	return wsjson.Write(ctx, conn, env)
+}
+
+func (s *DaemonSession) BrowseRemoteDir(ctx context.Context, targetID, relPath string) (ListDirResponse, error) {
+	reqID := uuid.New().String()
+	ch := make(chan ListDirResponse, 1)
+
+	s.mu.Lock()
+	conn := s.conn
+	if conn == nil {
+		s.mu.Unlock()
+		return ListDirResponse{}, fmt.Errorf("not connected to hub")
+	}
+	if s.pendingBrowse == nil {
+		s.pendingBrowse = make(map[string]chan ListDirResponse)
+	}
+	s.pendingBrowse[reqID] = ch
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.pendingBrowse, reqID)
+		s.mu.Unlock()
+	}()
+
+	if err := s.sendMsg(ctx, conn, "list_dir_request", ListDirRequest{
+		RequestID:      reqID,
+		RequesterID:    s.Keypair.DeviceID.String(),
+		TargetDeviceID: targetID,
+		Path:           relPath,
+	}); err != nil {
+		return ListDirResponse{}, err
+	}
+
+	select {
+	case resp := <-ch:
+		return resp, nil
+	case <-time.After(10 * time.Second):
+		return ListDirResponse{}, fmt.Errorf("timed out waiting for peer directory listing")
+	case <-ctx.Done():
+		return ListDirResponse{}, ctx.Err()
+	}
+}
+
+func (s *DaemonSession) RequestRemoteFile(ctx context.Context, targetID, relPath string) error {
+	s.mu.Lock()
+	conn := s.conn
+	s.mu.Unlock()
+	if conn == nil {
+		return fmt.Errorf("not connected to hub")
+	}
+	return s.sendMsg(ctx, conn, "pull_file_request", PullFileRequest{
+		RequesterID:    s.Keypair.DeviceID.String(),
+		TargetDeviceID: targetID,
+		Path:           relPath,
+	})
+}
+
+func (s *DaemonSession) notifyFileReady(fileName, savedPath string) {
+	s.mu.Lock()
+	ch := s.fileWaiters[fileName]
+	if ch != nil {
+		delete(s.fileWaiters, fileName)
+	}
+	s.mu.Unlock()
+	if ch != nil {
+		ch <- savedPath
+	}
+}
+
+func (s *DaemonSession) RequestRemoteFileAndWait(ctx context.Context, targetID, relPath string) (string, error) {
+	baseName := filepath.Base(relPath)
+	ch := make(chan string, 1)
+	s.mu.Lock()
+	if s.fileWaiters == nil {
+		s.fileWaiters = make(map[string]chan string)
+
+	}
+	s.fileWaiters[baseName] = ch
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.fileWaiters, baseName)
+		s.mu.Unlock()
+
+	}()
+	if err := s.RequestRemoteFile(ctx, targetID, relPath); err != nil {
+		return "", err
+	}
+	select {
+	case savedPath := <-ch:
+		return savedPath, nil
+	case <-time.After(60 * time.Second):
+		return "", fmt.Errorf("timed out waiting for file %s", baseName)
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }

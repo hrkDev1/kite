@@ -1,5 +1,7 @@
 //! Transfer session state machine, routing mode definitions, and integrity metadata.
 
+pub mod direct;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -65,6 +67,9 @@ pub enum TransferError {
         /// Configured ceiling in bytes.
         max_allowed: u64,
     },
+    /// Requested feature or direct transfer path is unavailable.
+    #[error("direct transfer unavailable or failed")]
+    NotImplemented,
 }
 
 /// Validates that a declared transfer size does not exceed `max_allowed`.
@@ -194,6 +199,17 @@ impl TransferCoordinator {
             entry.session.status = TransferStatus::Cancelled;
         }
         Some(entry.clone())
+    }
+
+    /// Returns the pending upload token if `sender_id` owns the transfer and it is [`TransferStatus::Accepted`].
+    #[must_use]
+    pub fn get_pending_upload(&self, id: TransferId, sender_id: DeviceId) -> Option<String> {
+        let entry = self.transfers.get(&id)?;
+        if entry.session.sender_id == sender_id && entry.session.status == TransferStatus::Accepted {
+            entry.upload_token.clone()
+        } else {
+            None
+        }
     }
 
     /// Consumes the upload token and transitions the transfer to [`TransferStatus::InProgress`].

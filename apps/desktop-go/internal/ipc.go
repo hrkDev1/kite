@@ -11,13 +11,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type SendCommand struct {
-	Action      string   `json:"action,omitempty"`
-	RecipientID string   `json:"recipient_id"`
-	FilePaths   []string `json:"file_paths"`
-	Passcode    string   `json:"passcode,omitempty"`
+	Action      string          `json:"action,omitempty"`
+	RecipientID string          `json:"recipient_id"`
+	FilePaths   []string        `json:"file_paths"`
+	Passcode    string          `json:"passcode,omitempty"`
+	Path        string          `json:"path"`
+	Reply       func(any) error `json:"-"`
 }
 
 func SocketPath() string {
@@ -39,6 +42,22 @@ func SocketPathProfile(profile string) string {
 
 func SendViaRunningDaemon(cmd SendCommand) error {
 	return SendViaRunningDaemonProfile("", cmd)
+}
+
+func CallDaemonProfile(profile string, cmd SendCommand, out any) error {
+	conn, err := net.Dial("unix", SocketPathProfile(profile))
+	if err != nil {
+		return fmt.Errorf("airbridge daemon not running: %w", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := json.NewEncoder(conn).Encode(cmd); err != nil {
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(conn).Decode(out)
 }
 
 func SendViaRunningDaemonProfile(profile string, cmd SendCommand) error {
@@ -106,6 +125,9 @@ func ListenIPCProfile(ctx context.Context, profile string, onSend func(ctx conte
 			}
 			for i, p := range cmd.FilePaths {
 				cmd.FilePaths[i] = NormalizeLocalPath(p)
+			}
+			cmd.Reply = func(v any) error {
+				return json.NewEncoder(c).Encode(v)
 			}
 			onSend(ctx, cmd)
 		}(conn)

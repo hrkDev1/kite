@@ -64,42 +64,47 @@ func SyncDolphinMenuProfile(ownDeviceID string, devices []PeerSummary, binaryPat
 		}
 	}
 
+	if len(peers) == 0 {
+		_ = os.Remove(target)
+		if bin, err := exec.LookPath("kbuildsycoca6"); err == nil {
+			_ = exec.Command(bin).Start()
+		} else if bin, err := exec.LookPath("kbuildsycoca5"); err == nil {
+			_ = exec.Command(bin).Start()
+		}
+		return nil
+	}
+
 	var b strings.Builder
 	b.WriteString("[Desktop Entry]\nType=Service\nMimeType=all/allfiles;\n")
 
-	if len(peers) == 0 {
-		b.WriteString("Actions=no_peers;\nX-KDE-Priority=TopLevel\n\n")
-		fmt.Fprintf(&b, "[Desktop Action no_peers]\nName=AirBridge (no trusted peers online)\nIcon=network-transmit-receive\nExec=%q\n", binaryPath)
-	} else {
-		actionIDs := make([]string, 0, len(peers))
-		for _, p := range peers {
-			actionIDs = append(actionIDs, "send_"+strings.ReplaceAll(p.ID, "-", ""))
-		}
+	actionIDs := make([]string, 0, len(peers))
+	for _, p := range peers {
+		actionIDs = append(actionIDs, "send_"+strings.ReplaceAll(p.ID, "-", ""))
+	}
 
-		fmt.Fprintf(&b, "Actions=%s;\nX-KDE-Priority=TopLevel\n", strings.Join(actionIDs, ";"))
-		if len(peers) > 1 {
-			b.WriteString("X-KDE-Submenu=Send via AirBridge\n")
-		}
-		b.WriteString("\n")
+	fmt.Fprintf(&b, "Actions=%s;\nX-KDE-Priority=TopLevel\n", strings.Join(actionIDs, ";"))
+	if len(peers) > 1 {
+		b.WriteString("X-KDE-Submenu=Send via AirBridge\n")
+	}
+	b.WriteString("\n")
 
-		for i, p := range peers {
-			safeName := strings.NewReplacer("\n", " ", "\r", " ", "[", " ", "]", " ", "'", " ").Replace(p.DisplayName)
-			label := safeName
-			if len(peers) == 1 {
-				label = fmt.Sprintf("Send to '%s' via kite", safeName)
-			}
-			icon := "network-transmit-receive"
-			switch p.Platform {
-			case "android":
-				icon = "smartphone"
-			case "desktop":
-				icon = "computer"
-			}
-			if slug != "" {
-				fmt.Fprintf(&b, "[Desktop Action %s]\nName=%s\nIcon=%s\nExec=%q --profile %q --send-to %s %%F\n\n", actionIDs[i], label, icon, binaryPath, slug, p.ID)
-			} else {
-				fmt.Fprintf(&b, "[Desktop Action %s]\nName=%s\nIcon=%s\nExec=%q --send-to %s %%F\n\n", actionIDs[i], label, icon, binaryPath, p.ID)
-			}
+	for i, p := range peers {
+		safeName := strings.NewReplacer("\n", " ", "\r", " ", "[", " ", "]", " ", "'", " ").Replace(p.DisplayName)
+		label := safeName
+		if len(peers) == 1 {
+			label = fmt.Sprintf("Send to '%s' via kite", safeName)
+		}
+		icon := "network-transmit-receive"
+		switch p.Platform {
+		case "android":
+			icon = "smartphone"
+		case "desktop":
+			icon = "computer"
+		}
+		if slug != "" {
+			fmt.Fprintf(&b, "[Desktop Action %s]\nName=%s\nIcon=%s\nExec=%q --profile %q --send-to %s %%F\n\n", actionIDs[i], label, icon, binaryPath, slug, p.ID)
+		} else {
+			fmt.Fprintf(&b, "[Desktop Action %s]\nName=%s\nIcon=%s\nExec=%q --send-to %s %%F\n\n", actionIDs[i], label, icon, binaryPath, p.ID)
 		}
 	}
 

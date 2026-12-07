@@ -25,7 +25,7 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::timeout;
@@ -35,6 +35,12 @@ use tracing_subscriber::EnvFilter;
 /// Timeout for a newly connected WebSocket client to complete Ed25519 handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+struct NetworkSettings {
+    name: String,
+    passcode: Option<String>,
+    claimed: bool,
+}
+
 struct AppState {
     config: HubConfig,
     hub_keypair: LocalDeviceKeypair,
@@ -42,6 +48,7 @@ struct AppState {
     /// Active authenticated WebSocket outbound channels keyed by `DeviceId`.
     sessions: RwLock<HashMap<DeviceId, mpsc::UnboundedSender<String>>>,
     transfers: RwLock<TransferCoordinator>,
+    network: RwLock<NetworkSettings>,
 }
 
 #[derive(Serialize)]
@@ -59,13 +66,28 @@ struct InviteResponse {
     pairing_uri: String,
 }
 
+#[derive(Serialize)]
+struct NetworkStatusResponse {
+    network_name: String,
+    claimed: bool,
+}
+
+#[derive(Deserialize)]
+struct NetworkSetupRequest {
+    network_name: String,
+    passcode: String,
+    #[serde(default)]
+    current_passcode: Option<String>,
+}
+
 fn default_config() -> HubConfig {
     HubConfig {
         hub: HubSection {
             name: String::from("AirBridge Local Hub"),
-            bind_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            bind_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             http_port: 5678,
             websocket_path: String::from("/ws"),
+            pairing_passcode: Some(String::from("kite-pair")),
         },
         discovery: DiscoverySection {
             enabled: true,
@@ -88,18 +110,72 @@ fn load_config() -> HubConfig {
     let config_path = env::var("AIRBRIDGE_CONFIG")
         .map_or_else(|_| PathBuf::from("configs/airbridge.toml"), PathBuf::from);
 
-    HubConfig::from_file(&config_path).unwrap_or_else(|_| default_config())
+    let mut cfg = HubConfig::from_file(&config_path).unwrap_or_else(|_| default_config());
+    if let Ok(pass) = env::var("AIRBRIDGE_PASSCODE") {
+        let trimmed = pass.trim().to_string();
+        cfg.hub.pairing_passcode = if trimmed.is_empty() { None } else { Some(trimmed) };
+    }
+    cfg
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     let online_devices = state.sessions.read().await.len();
+    let hub_name = state.network.read().await.name.clone();
     Json(HealthResponse {
         status: "ok",
-        hub_name: state.config.hub.name.clone(),
+        hub_name,
         hub_fingerprint: state.hub_keypair.fingerprint(),
         protocol_version: ProtocolVersion::default(),
         online_devices,
     })
+}
+
+async fn network_status_handler(State(state): State<Arc<AppState>>) -> Json<NetworkStatusResponse> {
+    let net = state.network.read().await;
+    Json(NetworkStatusResponse {
+        network_name: net.name.clone(),
+        claimed: net.claimed,
+    })
+}
+
+async fn network_setup_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<NetworkSetupRequest>,
+) -> Result<Json<NetworkStatusResponse>, StatusCode> {
+    let network_name = req.network_name.trim().to_string();
+    let passcode = req.passcode.trim().to_string();
+    if network_name.is_empty() || passcode.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    {
+        let mut net = state.network.write().await;
+        if net.claimed
+            && net.passcode.as_deref() != req.current_passcode.as_deref().map(str::trim)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+
+        {
+            let store = state
+                .store
+                .lock()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            store
+                .set_network_settings(&network_name, &passcode)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+
+        net.name = network_name.clone();
+        net.passcode = Some(passcode);
+        net.claimed = true;
+    }
+
+    broadcast_roster(&state).await;
+    Ok(Json(NetworkStatusResponse {
+        network_name,
+        claimed: true,
+    }))
 }
 
 async fn create_invite_handler(
@@ -197,8 +273,38 @@ async fn build_active_device_roster(state: &AppState) -> Vec<DeviceSummary> {
         .unwrap_or_default()
 }
 
+
+async fn approve_device_handler(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    axum::extract::Path(id_str): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> Result<StatusCode, StatusCode> {
+    if !addr.ip().is_loopback() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let uuid = uuid::Uuid::parse_str(&id_str).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let device_id = DeviceId(uuid);
+
+    {
+        let store = state
+            .store
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        store.approve(device_id).map_err(|err| match err {
+            IdentityError::UnknownDevice(_) => StatusCode::NOT_FOUND,
+            IdentityError::Revoked(_) => StatusCode::FORBIDDEN,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
+    }
+
+    broadcast_roster(&state).await;
+    Ok(StatusCode::OK)
+}
+
+
 async fn broadcast_roster(state: &AppState) {
     let devices = build_active_device_roster(state).await;
+    let hub_name = state.network.read().await.name.clone();
     let trust_by_id: HashMap<DeviceId, airbridge_core::TrustState> =
         devices.iter().map(|d| (d.id, d.trust_state)).collect();
 
@@ -212,7 +318,7 @@ async fn broadcast_roster(state: &AppState) {
         let _ = send_envelope(
             tx,
             ControlMessage::Welcome {
-                hub_name: state.config.hub.name.clone(),
+                hub_name: hub_name.clone(),
                 trust_state: own_trust,
                 devices: devices.clone(),
             },
@@ -282,12 +388,13 @@ async fn handle_ws_connection(socket: WebSocket, peer_addr: SocketAddr, state: A
     };
 
     // Step 4: Verify signature and persist enrollment in SQLite
+    let active_passcode = state.network.read().await.passcode.clone();
     let enrollment_result = {
         let Ok(mut store) = state.store.lock() else {
             writer_task.abort();
             return;
         };
-        store.verify_and_enroll(
+        store.verify_and_enroll_with_passcode(
             device_id,
             &display_name,
             platform,
@@ -296,6 +403,7 @@ async fn handle_ws_connection(socket: WebSocket, peer_addr: SocketAddr, state: A
             &state.hub_keypair.public_key_bytes(),
             &signature_hex,
             invite_token.as_deref(),
+            active_passcode.as_deref(),
         )
     };
 
@@ -322,22 +430,13 @@ async fn handle_ws_connection(socket: WebSocket, peer_addr: SocketAddr, state: A
         "Authenticated peer session established"
     );
 
-    // Register active session and send Welcome
+    // Register active session and broadcast updated roster to all connected peers
     state
         .sessions
         .write()
         .await
         .insert(device_id, out_tx.clone());
-    let devices = build_active_device_roster(&state).await;
-    let _ = send_envelope(
-        &out_tx,
-        ControlMessage::Welcome {
-            hub_name: state.config.hub.name.clone(),
-            trust_state: enrolled.trust_state,
-            devices,
-        },
-    )
-    .await;
+    broadcast_roster(&state).await;
 
     // Main authenticated message loop
     while let Some(envelope) = recv_envelope(&mut ws_receiver).await {
@@ -417,13 +516,13 @@ async fn handle_ws_connection(socket: WebSocket, peer_addr: SocketAddr, state: A
             ControlMessage::TransferDecision {
                 transfer_id,
                 accepted,
+                direct_endpoint,
             } => {
-                let Some(updated) =
-                    state
-                        .transfers
-                        .write()
-                        .await
-                        .apply_decision(transfer_id, device_id, accepted)
+                let Some(updated) = state
+                    .transfers
+                    .write()
+                    .await
+                    .apply_decision(transfer_id, device_id, accepted)
                 else {
                     continue;
                 };
@@ -435,6 +534,7 @@ async fn handle_ws_connection(socket: WebSocket, peer_addr: SocketAddr, state: A
                         ControlMessage::TransferDecision {
                             transfer_id,
                             accepted,
+                            direct_endpoint,
                         },
                     )
                     .await;
@@ -451,19 +551,88 @@ async fn handle_ws_connection(socket: WebSocket, peer_addr: SocketAddr, state: A
                         .await;
                     }
                 }
+            }
+            ControlMessage::TransferFallbackToRelay { transfer_id } => {
+                let relay_info = {
+                    let transfers = state.transfers.read().await;
+                    transfers.get_pending_upload(transfer_id, device_id)
+                };
 
-                if accepted
-                    && let (Some(recip_tx), Some(dl_tok)) = (
-                        sessions.get(&updated.session.recipient_id),
-                        updated.download_token,
-                    )
-                {
+                if let Some(up_tok) = relay_info {
                     let _ = send_envelope(
-                        recip_tx,
+                        &out_tx,
                         ControlMessage::TransferReady {
                             transfer_id,
-                            relay_path: format!("/transfers/{}/download", transfer_id.0),
-                            relay_token: dl_tok,
+                            relay_path: format!("/transfers/{}/upload", transfer_id.0),
+                            relay_token: up_tok,
+                        },
+                    )
+                    .await;
+                }
+            }
+            ControlMessage::ListDirRequest {
+                request_id,
+                requester_id,
+                target_device_id,
+                path,
+            } => {
+                if requester_id != device_id || !are_both_trusted(&state, requester_id, target_device_id) {
+                    continue;
+                }
+                if let Some(target_tx) = state.sessions.read().await.get(&target_device_id) {
+                    let _ = send_envelope(
+                        target_tx,
+                        ControlMessage::ListDirRequest {
+                            request_id,
+                            requester_id,
+                            target_device_id,
+                            path,
+                        },
+                    )
+                    .await;
+                }
+            }
+            ControlMessage::ListDirResponse {
+                request_id,
+                requester_id,
+                target_device_id,
+                path,
+                entries,
+                error,
+            } => {
+                if target_device_id != device_id || !are_both_trusted(&state, requester_id, target_device_id) {
+                    continue;
+                }
+                if let Some(req_tx) = state.sessions.read().await.get(&requester_id) {
+                    let _ = send_envelope(
+                        req_tx,
+                        ControlMessage::ListDirResponse {
+                            request_id,
+                            requester_id,
+                            target_device_id,
+                            path,
+                            entries,
+                            error,
+                        },
+                    )
+                    .await;
+                }
+            }
+            ControlMessage::PullFileRequest {
+                requester_id,
+                target_device_id,
+                path,
+            } => {
+                if requester_id != device_id || !are_both_trusted(&state, requester_id, target_device_id) {
+                    continue;
+                }
+                if let Some(target_tx) = state.sessions.read().await.get(&target_device_id) {
+                    let _ = send_envelope(
+                        target_tx,
+                        ControlMessage::PullFileRequest {
+                            requester_id,
+                            target_device_id,
+                            path,
                         },
                     )
                     .await;
@@ -511,9 +680,23 @@ async fn main() {
         hub_fingerprint = %hub_keypair.fingerprint(),
         %bind_addr,
         %ws_path,
+        pairing_passcode = ?config.hub.pairing_passcode,
         sqlite_path = ?config.storage.sqlite_path,
         "Starting AirBridge control-plane hub"
     );
+
+    let initial_network = match store.get_network_settings() {
+        Ok(Some((name, passcode))) => NetworkSettings {
+            name,
+            passcode: Some(passcode),
+            claimed: true,
+        },
+        _ => NetworkSettings {
+            name: config.hub.name.clone(),
+            passcode: config.hub.pairing_passcode.clone(),
+            claimed: false,
+        },
+    };
 
     let state = Arc::new(AppState {
         config,
@@ -521,13 +704,20 @@ async fn main() {
         store: Mutex::new(store),
         sessions: RwLock::new(HashMap::new()),
         transfers: RwLock::new(TransferCoordinator::new()),
+        network: RwLock::new(initial_network),
     });
 
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/network", get(network_status_handler))
+        .route("/network/setup", post(network_setup_handler))
         .route("/invites", post(create_invite_handler))
+        .route("/transfers/{id}/upload", post(upload_transfer_handler))
+        .route("/transfers/{id}/download", get(download_transfer_handler))
+        .route("/devices/{id}/approve", post(approve_device_handler))
         .route(&ws_path, get(ws_handler))
-        .with_state(state);
+        .layer(tower_http::cors::CorsLayer::permissive())
+        .with_state(Arc::clone(&state));
 
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(l) => l,
@@ -536,6 +726,31 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    let advertiser = if state.config.discovery.enabled {
+    let ad = airbridge_discovery::HubAdvertisement {
+        instance_name: state.config.hub.name.clone(),
+        port: state.config.hub.http_port,
+        ws_path: state.config.hub.websocket_path.clone(),
+        fingerprint: state.hub_keypair.fingerprint(),
+        protocol_version: format!("{PROTOCOL_VERSION_MAJOR}.0"),
+    };
+    match airbridge_discovery::MdnsAdvertiser::start(&state.config.discovery.service_type, &ad) {
+        Ok(adv) => {
+            info!(
+                service_type = %state.config.discovery.service_type,
+                "Advertising AirBridge hub over mDNS/DNS-SD"
+            );
+            Some(adv)
+        }
+        Err(err) => {
+            warn!(error = %err, "Failed to start mDNS advertiser; continuing with manual IP mode");
+            None
+        }
+    }
+    } else {
+        None
+    }; 
 
     if let Err(err) = axum::serve(
         listener,
@@ -546,12 +761,18 @@ async fn main() {
     {
         error!(error = %err, "HTTP/WebSocket server terminated with error");
     }
-}
+
+    if let Some(adv) = advertiser {
+        adv.shutdown();
+    }
+} 
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     info!("Shutdown signal received, stopping AirBridge hub");
 }
+
+
 
 fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers
@@ -630,11 +851,29 @@ async fn upload_transfer_handler(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    state
-        .transfers
-        .write()
+    if let Some(staged_entry) = state
+    .transfers
+    .write()
+    .await
+    .mark_staged(transfer_id, final_path)
+    && let Some(dl_tok) = staged_entry.download_token
+    && let Some(recip_tx) = state
+        .sessions
+        .read()
         .await
-        .mark_staged(transfer_id, final_path);
+        .get(&staged_entry.session.recipient_id)
+{
+    let _ = send_envelope(
+        recip_tx,
+        ControlMessage::TransferReady {
+            transfer_id,
+            relay_path: format!("/transfers/{}/download", transfer_id.0),
+            relay_token: dl_tok,
+        },
+    )
+    .await;
+}
+        
 
     Ok(StatusCode::CREATED)
 }
@@ -643,6 +882,7 @@ async fn download_transfer_handler(
     axum::extract::Path(id_str): axum::extract::Path<String>,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<AppState>>,
+
 ) -> Result<impl IntoResponse, StatusCode> {
     let uuid = uuid::Uuid::parse_str(&id_str).map_err(|_| StatusCode::BAD_REQUEST)?;
     let transfer_id = airbridge_core::TransferId(uuid);
@@ -677,4 +917,23 @@ async fn download_transfer_handler(
     }
 
     Ok((resp_headers, body))
+}
+
+
+fn are_both_trusted(state: &AppState, a: DeviceId, b: DeviceId) -> bool {
+    a != b
+        && state
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.list().ok())
+            .is_some_and(|list| {
+                let a_ok = list.iter().any(|d| {
+                    d.device_id == a && d.trust_state == airbridge_core::TrustState::Trusted
+                });
+                let b_ok = list.iter().any(|d| {
+                    d.device_id == b && d.trust_state == airbridge_core::TrustState::Trusted
+                });
+                a_ok && b_ok
+            })
 }

@@ -20,6 +20,8 @@ type ClientConfig struct {
 	AutoAcceptTrusted bool           `json:"auto_accept_trusted"`
 	ReceiveDir        string         `json:"receive_dir,omitempty"`
 	Networks          []NetworkEntry `json:"networks,omitempty"`
+	BrowseRoot        string         `json:"browse_root,omitempty"`
+	DisableBrowse     bool           `json:"disable_browse"`
 }
 
 func EffectiveReceiveDir(profile string) string {

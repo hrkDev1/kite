@@ -109,6 +109,9 @@ pub struct HubSection {
     pub http_port: u16,
     /// Relative path for the WebSocket control channel.
     pub websocket_path: String,
+    /// Optional reusable pairing passcode allowing multiple devices to enroll as Trusted.
+    #[serde(default)]
+    pub pairing_passcode: Option<String>,
 }
 
 /// mDNS/DNS-SD advertisement and browsing configuration.
@@ -201,3 +204,4 @@ level = "info"
         assert!(cfg.discovery.enabled);
     }
 }
+

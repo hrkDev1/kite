@@ -13,3 +13,5 @@ workspace = true
 airbridge-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+mdns-sd.workspace = true
+tokio = { version = "1.43", features = ["fs", "io-util", "net", "rt", "time"] }

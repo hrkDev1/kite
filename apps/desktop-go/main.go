@@ -96,6 +96,8 @@ func newRootCmd() *cobra.Command {
 		newShellSetupCmd(),
 		newWhoamiCmd(&opts),
 		newStatusCmd(&opts),
+		newBrowseCmd(&opts),
+		newPullCmd(&opts),
 	)
 
 	return rootCmd
@@ -459,6 +461,12 @@ func runDaemon(parentCtx context.Context, opts globalOpts, initialInvite string)
 		}
 	}()
 
+	go func() {
+		if err := internal.StartWebDAVServer(ctx, "127.0.0.1:47825", session); err != nil {
+			fmt.Fprintf(os.Stderr, "WebDAV server warning: %v\n", err)
+		}
+	}()
+
 	defer func() {
 		_ = internal.SyncDolphinMenuProfile(kp.DeviceID.String(), nil, binPath, opts.profile)
 	}()
@@ -526,7 +534,7 @@ func resolveBinaryPath() string {
 
 func ensureDolphinExtension(profile, binaryPath string) error {
 	if _, err := exec.LookPath("dolphin"); err != nil {
-		return nil // Dolphin not installed; skip service menu setup
+		return nil
 	}
 
 	idPath, err := internal.ProfileIdentityPath(profile)
@@ -538,7 +546,6 @@ func ensureDolphinExtension(profile, binaryPath string) error {
 		return err
 	}
 
-	// Ensures ~/.local/share/kio/servicemenus exists and cleans stale entries until peers sync
 	return internal.SyncDolphinMenuProfile(kp.DeviceID.String(), nil, binaryPath, profile)
 }
 
@@ -569,4 +576,59 @@ func resolveHubWithMetadata(profile, explicitWS string) (wsURL, httpBase, finger
 		return "", "", "", "", err
 	}
 	return hub.WSURL, hub.HTTPBaseURL, hub.Fingerprint, hub.InstanceName, nil
+}
+
+func newBrowseCmd(opts *globalOpts) *cobra.Command {
+	return &cobra.Command{
+		Use:   "browse <device-name-or-uuid> [path]",
+		Short: "List files and folders on a connected trusted peer",
+		Args:  cobra.RangeArgs(1, 2),
+		RunE: func(_ *cobra.Command, args []string) error {
+			target := internal.ResolvePeerID(opts.profile, args[0])
+			relPath := ""
+			if len(args) == 2 {
+				relPath = args[1]
+			}
+			var resp internal.ListDirResponse
+			if err := internal.CallDaemonProfile(opts.profile, internal.SendCommand{
+				Action:      "browse",
+				RecipientID: target,
+				Path:        relPath,
+			}, &resp); err != nil {
+				return err
+			}
+			if resp.Error != "" {
+				return fmt.Errorf("remote error: %s", resp.Error)
+			}
+			fmt.Printf("/%s\n", resp.Path)
+			for _, e := range resp.Entries {
+				if e.IsDir {
+					fmt.Printf("  [DIR]  %s/\n", e.Name)
+				} else {
+					fmt.Printf("  [FILE] %s (%d bytes)\n", e.Name, e.ByteSize)
+				}
+			}
+			return nil
+		},
+	}
+}
+
+func newPullCmd(opts *globalOpts) *cobra.Command {
+	return &cobra.Command{
+		Use:   "pull <device-name-or-uuid> <remote-path>",
+		Short: "Download a file from a connected trusted peer",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(_ *cobra.Command, args []string) error {
+			target := internal.ResolvePeerID(opts.profile, args[0])
+			if err := internal.SendViaRunningDaemonProfile(opts.profile, internal.SendCommand{
+				Action:      "pull",
+				RecipientID: target,
+				Path:        args[1],
+			}); err != nil {
+				return err
+			}
+			fmt.Printf("Requested %s (transfer will auto-save to %s)\n", args[1], internal.EffectiveReceiveDir(opts.profile))
+			return nil
+		},
+	}
 }

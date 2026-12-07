@@ -266,7 +266,48 @@ impl SqliteIdentityStore {
                 token TEXT PRIMARY KEY,
                 created_at INTEGER NOT NULL DEFAULT (unixepoch())
             );
+
+            CREATE TABLE IF NOT EXISTS hub_settings (
+                singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                network_name TEXT NOT NULL,
+                pairing_passcode TEXT NOT NULL
+            );
             ",
+        )?;
+        Ok(())
+    }
+
+    /// Loads the persisted network name and reusable pairing passcode, if configured.
+    ///
+    /// # Errors
+    /// Returns [`IdentityError::Storage`] on SQLite failure.
+    pub fn get_network_settings(&self) -> Result<Option<(String, String)>, IdentityError> {
+        self.conn
+            .query_row(
+                "SELECT network_name, pairing_passcode FROM hub_settings WHERE singleton_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Persists the network name and reusable pairing passcode in SQLite.
+    ///
+    /// # Errors
+    /// Returns [`IdentityError::Storage`] on SQLite failure.
+    pub fn set_network_settings(
+        &self,
+        network_name: &str,
+        pairing_passcode: &str,
+    ) -> Result<(), IdentityError> {
+        self.conn.execute(
+            "INSERT INTO hub_settings (singleton_id, network_name, pairing_passcode)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(singleton_id) DO UPDATE SET
+                network_name = excluded.network_name,
+                pairing_passcode = excluded.pairing_passcode",
+            params![network_name, pairing_passcode],
         )?;
         Ok(())
     }
@@ -333,6 +374,37 @@ impl SqliteIdentityStore {
         signature_hex: &str,
         invite_token: Option<&str>,
     ) -> Result<DeviceIdentity, IdentityError> {
+        self.verify_and_enroll_with_passcode(
+            device_id,
+            display_name,
+            platform,
+            public_key_hex,
+            nonce,
+            hub_public_key_bytes,
+            signature_hex,
+            invite_token,
+            None,
+        )
+    }
+
+    /// Verifies an Ed25519 challenge signature and enrolls/updates the device,
+    /// accepting either a single-use SQLite invite token or the reusable hub passcode.
+    ///
+    /// # Errors
+    /// Returns [`IdentityError`] on invalid key/signature, bad invite/passcode, or revoked device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_and_enroll_with_passcode(
+        &mut self,
+        device_id: DeviceId,
+        display_name: &str,
+        platform: DevicePlatform,
+        public_key_hex: &str,
+        nonce: &[u8; 32],
+        hub_public_key_bytes: &[u8; 32],
+        signature_hex: &str,
+        invite_token: Option<&str>,
+        pairing_passcode: Option<&str>,
+    ) -> Result<DeviceIdentity, IdentityError> {
         let pub_bytes = decode_32_bytes(public_key_hex)?;
         let verifying_key =
             VerifyingKey::from_bytes(&pub_bytes).map_err(|_| IdentityError::InvalidPublicKey)?;
@@ -353,12 +425,20 @@ impl SqliteIdentityStore {
 
         let redeemed_invite = match invite_token {
             Some(token) => {
-                let deleted =
-                    tx.execute("DELETE FROM invite_tokens WHERE token = ?1", params![token])?;
-                if deleted == 0 {
-                    return Err(IdentityError::InvalidInviteToken);
+                let passcode_matches = pairing_passcode
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .is_some_and(|p| p == token);
+                if passcode_matches {
+                    true
+                } else {
+                    let deleted =
+                        tx.execute("DELETE FROM invite_tokens WHERE token = ?1", params![token])?;
+                    if deleted == 0 {
+                        return Err(IdentityError::InvalidInviteToken);
+                    }
+                    true
                 }
-                true
             }
             None => false,
         };
