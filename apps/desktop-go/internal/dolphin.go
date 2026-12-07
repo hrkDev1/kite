@@ -66,12 +66,19 @@ func SyncDolphinMenuProfile(ownDeviceID string, devices []PeerSummary, binaryPat
 
 	if len(peers) == 0 {
 		_ = os.Remove(target)
+		_ = os.Remove(filepath.Join(home, ".local", "share", "remoteview", "kite-devices.desktop"))
 		if bin, err := exec.LookPath("kbuildsycoca6"); err == nil {
 			_ = exec.Command(bin).Start()
 		} else if bin, err := exec.LookPath("kbuildsycoca5"); err == nil {
 			_ = exec.Command(bin).Start()
 		}
 		return nil
+	}
+
+	remoteDir := filepath.Join(home, ".local", "share", "remoteview")
+	if os.MkdirAll(remoteDir, 0o755) == nil {
+		remoteEntry := "[Desktop Entry]\nName=Kite Devices\nIcon=folder-remote\nType=Link\nURL=webdav://127.0.0.1:47825/\n"
+		_ = os.WriteFile(filepath.Join(remoteDir, "kite-devices.desktop"), []byte(remoteEntry), 0o644)
 	}
 
 	var b strings.Builder
@@ -101,10 +108,14 @@ func SyncDolphinMenuProfile(ownDeviceID string, devices []PeerSummary, binaryPat
 		case "desktop":
 			icon = "computer"
 		}
+		execBin := binaryPath
+		if strings.ContainsAny(execBin, " \t") {
+			execBin = fmt.Sprintf("%q", execBin)
+		}
 		if slug != "" {
-			fmt.Fprintf(&b, "[Desktop Action %s]\nName=%s\nIcon=%s\nExec=%q --profile %q --send-to %s %%F\n\n", actionIDs[i], label, icon, binaryPath, slug, p.ID)
+			fmt.Fprintf(&b, "[Desktop Action %s]\nName=%s\nIcon=%s\nExec=%s --profile %q --send-to %s %%F\n\n", actionIDs[i], label, icon, execBin, slug, p.ID)
 		} else {
-			fmt.Fprintf(&b, "[Desktop Action %s]\nName=%s\nIcon=%s\nExec=%q --send-to %s %%F\n\n", actionIDs[i], label, icon, binaryPath, p.ID)
+			fmt.Fprintf(&b, "[Desktop Action %s]\nName=%s\nIcon=%s\nExec=%s --send-to %s %%F\n\n", actionIDs[i], label, icon, execBin, p.ID)
 		}
 	}
 

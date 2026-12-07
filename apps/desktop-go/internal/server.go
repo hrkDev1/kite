@@ -188,6 +188,9 @@ func PrintStatus(profile string) error {
 	running := IsDaemonRunningProfile(profile)
 	fmt.Printf("Device ID : %s\n", kp.DeviceID)
 	fmt.Printf("Daemon    : %v (socket: %s)\n", running, SocketPathProfile(profile))
+	if tsIP := DetectTailscaleIP(); tsIP != "" {
+		fmt.Printf("Tailscale : %s\n", tsIP)
+	}
 
 	cfgPath, err := DefaultConfigPath(profile)
 	if err != nil {

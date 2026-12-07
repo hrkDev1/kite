@@ -11,8 +11,8 @@ const (
 	blockEnd   = "# <<< airbridge <<<"
 )
 
-// EnsureShellIntegration installs bash and fish completion blocks (including
-// `send <TAB>` peer+file completion) into the user's shell rc files.
+// EnsureShellIntegration installs bash and fish completion blocks (for `kite`
+// and `send <TAB>` peer+file completion) into the user's shell rc files.
 func EnsureShellIntegration() error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -28,15 +28,15 @@ func EnsureShellIntegration() error {
 			filepath.Join(home, ".bashrc"),
 			blockStart + "\n" +
 				`export PATH="$HOME/.local/bin:$PATH"` + "\n" +
-				`if command -v airbridge-desktop >/dev/null 2>&1; then` + "\n" +
-				`  source <(airbridge-desktop completion bash)` + "\n" +
-				`  send() { airbridge-desktop send "$@"; }` + "\n" +
-				`  _airbridge_send() {` + "\n" +
-				`    COMP_WORDS=("airbridge-desktop" "send" "${COMP_WORDS[@]:1}")` + "\n" +
+				`if command -v kite >/dev/null 2>&1; then` + "\n" +
+				`  source <(kite completion bash)` + "\n" +
+				`  send() { kite send "$@"; }` + "\n" +
+				`  _kite_send() {` + "\n" +
+				`    COMP_WORDS=("kite" "send" "${COMP_WORDS[@]:1}")` + "\n" +
 				`    COMP_CWORD=$((COMP_CWORD + 1))` + "\n" +
-				`    __start_airbridge-desktop` + "\n" +
+				`    __start_kite` + "\n" +
 				`  }` + "\n" +
-				`  complete -o default -F _airbridge_send send` + "\n" +
+				`  complete -o default -F _kite_send send` + "\n" +
 				`fi` + "\n" + blockEnd,
 		},
 		{
@@ -44,10 +44,10 @@ func EnsureShellIntegration() error {
 			filepath.Join(home, ".config", "fish", "config.fish"),
 			blockStart + "\n" +
 				`fish_add_path -g "$HOME/.local/bin"` + "\n" +
-				`if type -q airbridge-desktop` + "\n" +
-				`  airbridge-desktop completion fish | source` + "\n" +
-				`  function send --wraps='airbridge-desktop send'` + "\n" +
-				`    airbridge-desktop send $argv` + "\n" +
+				`if type -q kite` + "\n" +
+				`  kite completion fish | source` + "\n" +
+				`  function send --wraps='kite send'` + "\n" +
+				`    kite send $argv` + "\n" +
 				`  end` + "\n" +
 				`end` + "\n" + blockEnd,
 		},

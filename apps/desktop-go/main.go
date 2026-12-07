@@ -34,8 +34,8 @@ func newRootCmd() *cobra.Command {
 	var opts globalOpts
 
 	rootCmd := &cobra.Command{
-		Use:           "airbridge-desktop",
-		Short:         "AirBridge headless Linux daemon and CLI",
+		Use:           "kite",
+		Short:         "Kite headless Linux daemon and CLI",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -85,15 +85,16 @@ func newRootCmd() *cobra.Command {
 	rootCmd.PersistentFlags().StringVar(&opts.hubURL, "hub", "", "Explicit hub WebSocket URL (e.g. ws://127.0.0.1:5678/ws)")
 	rootCmd.Flags().StringVar(&opts.sendTo, "send-to", "", "Target recipient DeviceId UUID (shorthand for 'send')")
 
+	rootCmd.CompletionOptions.HiddenDefaultCmd = true
 	rootCmd.AddCommand(
 		newDaemonCmd(&opts),
 		newPairCmd(&opts),
 		newNetworkCmd(&opts),
+		newTailscaleCmd(&opts),
 		newConfigCmd(&opts),
 		newPeersCmd(&opts),
 		newFilesCmd(&opts),
 		newSendCmd(&opts),
-		newShellSetupCmd(),
 		newWhoamiCmd(&opts),
 		newStatusCmd(&opts),
 		newBrowseCmd(&opts),
@@ -315,6 +316,67 @@ func newNetworkCmd(opts *globalOpts) *cobra.Command {
 	return cmd
 }
 
+func newTailscaleCmd(opts *globalOpts) *cobra.Command {
+	var peerQuery string
+	var passcode string
+	var netName string
+	var port int
+	var createFlag bool
+	var joinFlag bool
+	var saveOnly bool
+
+	cmd := &cobra.Command{
+		Use:   "tailscale",
+		Short: "Discover and connect to an AirBridge hub over Tailscale (100.x.y.z / MagicDNS)",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			var mode *bool
+			if createFlag {
+				v := true
+				mode = &v
+			} else if joinFlag {
+				v := false
+				mode = &v
+			}
+			cfg, token, err := internal.ConnectTailscaleInteractive(
+				cmd.Context(),
+				opts.profile,
+				peerQuery,
+				passcode,
+				netName,
+				port,
+				mode,
+			)
+			if err != nil {
+				return err
+			}
+			opts.hubURL = cfg.FallbackWSURL
+			_ = ensureDolphinExtension(opts.profile, resolveBinaryPath())
+
+			if saveOnly {
+				return nil
+			}
+			if internal.IsDaemonRunningProfile(opts.profile) {
+				_ = internal.SendViaRunningDaemonProfile(opts.profile, internal.SendCommand{
+					Action:   "reconnect",
+					Passcode: token,
+				})
+				fmt.Println("Switched running daemon to Tailscale hub.")
+				return nil
+			}
+			return runDaemon(cmd.Context(), *opts, token)
+		},
+	}
+
+	cmd.Flags().StringVar(&peerQuery, "peer", "", "Tailscale peer hostname, MagicDNS name, or 100.x.y.z IP")
+	cmd.Flags().StringVar(&passcode, "passcode", "", "Network passcode")
+	cmd.Flags().StringVar(&netName, "name", "", "Network name when creating")
+	cmd.Flags().IntVar(&port, "port", 5678, "Hub port on the Tailscale peer")
+	cmd.Flags().BoolVar(&createFlag, "create", false, "Create/claim a new network on the Tailscale hub")
+	cmd.Flags().BoolVar(&joinFlag, "join", false, "Join an existing network on the Tailscale hub")
+	cmd.Flags().BoolVar(&saveOnly, "save-only", false, "Save config without starting foreground daemon")
+	return cmd
+}
+
 func newConfigCmd(opts *globalOpts) *cobra.Command {
 	var receiveDir string
 
@@ -439,12 +501,27 @@ func runDaemon(parentCtx context.Context, opts globalOpts, initialInvite string)
 
 	go func() {
 		err := internal.ListenIPCProfile(ctx, opts.profile, func(callCtx context.Context, cmd internal.SendCommand) {
-			if cmd.Action == "reconnect" {
+			switch cmd.Action {
+			case "reconnect":
 				select {
 				case reconnectCh <- cmd.Passcode:
 				default:
 				}
 				session.ForceReconnect()
+				return
+			case "browse":
+				resp, err := session.BrowseRemoteDir(callCtx, cmd.RecipientID, cmd.Path)
+				if err != nil {
+					resp = internal.ListDirResponse{Error: err.Error()}
+				}
+				if cmd.Reply != nil {
+					_ = cmd.Reply(resp)
+				}
+				return
+			case "pull":
+				if err := session.RequestRemoteFile(callCtx, cmd.RecipientID, cmd.Path); err != nil {
+					internal.NotifyDesktop("Pull Failed", err.Error())
+				}
 				return
 			}
 			for _, fp := range cmd.FilePaths {
@@ -526,10 +603,22 @@ func runDaemon(parentCtx context.Context, opts globalOpts, initialInvite string)
 
 func resolveBinaryPath() string {
 	binPath, err := os.Executable()
-	if err != nil || binPath == "" {
-		return "airbridge-desktop"
+	if err == nil && binPath != "" && !strings.Contains(binPath, "go-build") && !strings.HasPrefix(binPath, os.TempDir()) {
+		return binPath
 	}
-	return binPath
+	if home, err := os.UserHomeDir(); err == nil {
+		localKite := filepath.Join(home, ".local", "bin", "kite")
+		if _, err := os.Stat(localKite); err == nil {
+			return localKite
+		}
+	}
+	if p, err := exec.LookPath("kite"); err == nil {
+		return p
+	}
+	if binPath != "" {
+		return binPath
+	}
+	return "kite"
 }
 
 func ensureDolphinExtension(profile, binaryPath string) error {
@@ -583,6 +672,17 @@ func newBrowseCmd(opts *globalOpts) *cobra.Command {
 		Use:   "browse <device-name-or-uuid> [path]",
 		Short: "List files and folders on a connected trusted peer",
 		Args:  cobra.RangeArgs(1, 2),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			if len(args) == 0 {
+				peers := internal.LoadCachedPeers(opts.profile)
+				out := make([]string, 0, len(peers))
+				for _, p := range peers {
+					out = append(out, fmt.Sprintf("%s\t%s (%s)", p.ID, p.DisplayName, p.Platform))
+				}
+				return out, cobra.ShellCompDirectiveNoFileComp
+			}
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		},
 		RunE: func(_ *cobra.Command, args []string) error {
 			target := internal.ResolvePeerID(opts.profile, args[0])
 			relPath := ""
@@ -618,6 +718,17 @@ func newPullCmd(opts *globalOpts) *cobra.Command {
 		Use:   "pull <device-name-or-uuid> <remote-path>",
 		Short: "Download a file from a connected trusted peer",
 		Args:  cobra.ExactArgs(2),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			if len(args) == 0 {
+				peers := internal.LoadCachedPeers(opts.profile)
+				out := make([]string, 0, len(peers))
+				for _, p := range peers {
+					out = append(out, fmt.Sprintf("%s\t%s (%s)", p.ID, p.DisplayName, p.Platform))
+				}
+				return out, cobra.ShellCompDirectiveNoFileComp
+			}
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		},
 		RunE: func(_ *cobra.Command, args []string) error {
 			target := internal.ResolvePeerID(opts.profile, args[0])
 			if err := internal.SendViaRunningDaemonProfile(opts.profile, internal.SendCommand{
