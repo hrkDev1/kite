@@ -162,7 +162,7 @@ or connect to the explicit hub:
 ./airbridge peers
 ./airbridge send <device-name> ./path/to/file.txt
 
-
+```
 ## Configration 
 
 ```
@@ -170,11 +170,6 @@ cargo fmt --all -- --check
 cargo clippy --workspcace -all-targets -- -D warnings
 cargo test --workspace
 ```
-
-## Futher Documentatio
-- `docs/architecture.md` - system components and responsibilities 
-- `docs/protocol.md` - control-plane flow and mDNS discovery
-- `docs/security.md` - Identity , pairing and trust model 
 
 
 note: if you seen somewhere airbridge in cli instead of kite  please ignore it , its really tough to change each one. 
