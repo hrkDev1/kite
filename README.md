@@ -37,7 +37,6 @@ Running `airbridge-hub` on a free VPS lets your laptops and phones connect from 
 ### 1. Install & start Hub on the Vps
 
 ```bash
-curl -fsSL [https://raw.githubusercontent.com/hrkDev1/kite/main/scripts/install-release.sh](https://raw.githubusercontent.com/hrkDev1/kite/main/scripts/install-release.sh) | bash -s -- --hub
 
 ```
 
