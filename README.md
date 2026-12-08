@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/kite-icon.png" alt="Kite Logo" width="128" />
+</p>
+
 # Kite (AirBridge)
 
 A self-hosted , local-network file -sharing ecosystem inspired by airdrop,kite pairs a rust hub with a headless go linux desktop daemon and cli featureing kde dolhpine integration(for now will add nautilus , and thunder later too.) and a native Android app.

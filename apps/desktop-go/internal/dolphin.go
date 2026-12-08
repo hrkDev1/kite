@@ -1,12 +1,16 @@
 package internal
 
 import (
+	_ "embed"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 )
+
+//go:embed kite-icon.png
+var kiteIconPNG []byte
 
 type PeerSummary struct {
 	ID          string `json:"id"`
@@ -15,9 +19,27 @@ type PeerSummary struct {
 	TrustState  string `json:"trust_state"`
 }
 
+func ensureKiteIcon() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "network-transmit-receive"
+	}
+	iconPath := filepath.Join(home, ".local", "share", "icons", "hicolor", "256x256", "apps", "kite.png")
+	if info, err := os.Stat(iconPath); err == nil && info.Size() == int64(len(kiteIconPNG)) {
+		return iconPath
+	}
+	if err := os.MkdirAll(filepath.Dir(iconPath), 0o755); err != nil {
+		return "network-transmit-receive"
+	}
+	if err := os.WriteFile(iconPath, kiteIconPNG, 0o644); err != nil {
+		return "network-transmit-receive"
+	}
+	return iconPath
+}
+
 func NotifyDesktop(title, body string) {
 	if bin, err := exec.LookPath("notify-send"); err == nil {
-		_ = exec.Command(bin, "-a", "AirBridge", "-i", "network-transmit-receive", title, body).Start()
+		_ = exec.Command(bin, "-a", "Kite", "-i", ensureKiteIcon(), title, body).Start()
 	}
 }
 
@@ -26,8 +48,9 @@ func NotifyDesktopFile(title, body, filePath string) {
 	if err != nil {
 		return
 	}
+	icon := ensureKiteIcon()
 	go func() {
-		out, err := exec.Command(bin, "-a", "AirBridge", "-i", "network-transmit-receive", "--action=open=Open", title, body).Output()
+		out, err := exec.Command(bin, "-a", "Kite", "-i", icon, "--action=open=Open", title, body).Output()
 		if err == nil && strings.TrimSpace(string(out)) == "open" && filePath != "" {
 			if opener, err := exec.LookPath("xdg-open"); err == nil {
 				_ = exec.Command(opener, filePath).Start()
