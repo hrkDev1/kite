@@ -74,11 +74,15 @@ if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet ai
   echo "==> Stopping existing airbridge-desktop.service"
   systemctl --user stop airbridge-desktop.service
 fi
+pkill -u "${USER}" -f "${BIN_DIR}/(kite|airbridge-desktop) daemon" 2>/dev/null || true
 
 URL="https://github.com/${REPO}/releases/latest/download/kite-linux-${GOARCH}"
 echo "==> Downloading kite from ${URL}"
 curl -fsSL "$URL" -o "${BIN_DIR}/kite.new"
 rm -f "${BIN_DIR}/kite" "${BIN_DIR}/airbridge-desktop"
+rm -f "${XDG_RUNTIME_DIR:-/tmp}"/airbridge-desktop*.sock
+rm -f "${HOME}/.local/share/kio/servicemenus"/airbridge-send*.desktop
+rm -f "${HOME}/.local/share/remoteview"/kite-devices*.desktop
 mv -f "${BIN_DIR}/kite.new" "${BIN_DIR}/kite"
 chmod +x "${BIN_DIR}/kite"
 ln -sf "${BIN_DIR}/kite" "${BIN_DIR}/airbridge-desktop"

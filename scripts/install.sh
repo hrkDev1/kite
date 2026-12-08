@@ -19,9 +19,13 @@ if systemctl --user is-active --quiet "${UNIT_NAME}" 2>/dev/null; then
   echo "==> Stopping existing ${UNIT_NAME}"
   systemctl --user stop "${UNIT_NAME}"
 fi
+pkill -u "${USER}" -f "${BIN_DIR}/(kite|airbridge-desktop) daemon" 2>/dev/null || true
 
 echo "==> Removing any previous kite installation in ${BIN_DIR}"
 rm -f "${BIN_DIR}/kite" "${BIN_DIR}/airbridge-desktop" "${BIN_DIR}/kite.new"
+rm -f "${XDG_RUNTIME_DIR:-/tmp}"/airbridge-desktop*.sock
+rm -f "${HOME}/.local/share/kio/servicemenus"/airbridge-send*.desktop
+rm -f "${HOME}/.local/share/remoteview"/kite-devices*.desktop
 
 echo "==> Building kite into ${BIN_DIR}/kite"
 (cd "${REPO_ROOT}/apps/desktop-go" && go build -o "${BIN_DIR}/kite.new" .)
