@@ -45,6 +45,7 @@ type DaemonSession struct {
 	BinaryPath  string
 	HubBaseURL  string
 	Profile     string
+	WebDAVURL   string
 
 	mu            sync.Mutex
 	conn          *websocket.Conn
@@ -140,7 +141,7 @@ func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken s
 			if err := json.Unmarshal(env.Payload.Data, &w); err == nil {
 				s.updateTrustedPeers(w.Devices)
 				_ = SaveCachedPeers(s.Profile, s.Keypair.DeviceID.String(), w.Devices)
-				_ = SyncDolphinMenuProfile(s.Keypair.DeviceID.String(), w.Devices, s.BinaryPath, s.Profile)
+				_ = SyncDolphinMenuProfileWithWebDAV(s.Keypair.DeviceID.String(), w.Devices, s.BinaryPath, s.Profile, s.WebDAVURL)
 			}
 
 		case "transfer_offer":
@@ -431,6 +432,7 @@ func (s *DaemonSession) handleInboundRelayDownload(transferID, relayPath, relayT
 			NotifyDesktop("Receive Failed", fmt.Sprintf("%s: %v", inItem.FileName, err))
 			return
 		}
+		s.notifyFileReady(inItem.FileName, savedPath)
 		NotifyDesktopFile("File Received", fmt.Sprintf("%s saved to %s", inItem.FileName, inItem.DestDir), savedPath)
 	}()
 }

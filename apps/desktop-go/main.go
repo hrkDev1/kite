@@ -36,6 +36,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd := &cobra.Command{
 		Use:           "kite",
 		Short:         "Kite headless Linux daemon and CLI",
+		Args:          cobra.ArbitraryArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -44,18 +45,23 @@ func newRootCmd() *cobra.Command {
 				if len(args) == 0 {
 					return fmt.Errorf("--send-to requires at least one file path")
 				}
+				target := internal.ResolvePeerID(opts.profile, opts.sendTo)
 				absFiles := make([]string, 0, len(args))
 				for _, p := range args {
-					if abs, err := filepath.Abs(p); err == nil {
+					norm := internal.NormalizeLocalPath(p)
+					if abs, err := filepath.Abs(norm); err == nil {
 						absFiles = append(absFiles, abs)
 					} else {
-						absFiles = append(absFiles, p)
+						absFiles = append(absFiles, norm)
 					}
 				}
 				return internal.SendViaRunningDaemonProfile(opts.profile, internal.SendCommand{
-					RecipientID: opts.sendTo,
+					RecipientID: target,
 					FilePaths:   absFiles,
 				})
+			}
+			if len(args) > 0 {
+				return fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath())
 			}
 
 			binPath := resolveBinaryPath()
@@ -538,11 +544,17 @@ func runDaemon(parentCtx context.Context, opts globalOpts, initialInvite string)
 		}
 	}()
 
-	go func() {
-		if err := internal.StartWebDAVServer(ctx, "127.0.0.1:47825", session); err != nil {
-			fmt.Fprintf(os.Stderr, "WebDAV server warning: %v\n", err)
-		}
-	}()
+	if webdavLn, webdavURL, err := internal.ListenWebDAV("127.0.0.1:47825"); err != nil {
+		fmt.Fprintf(os.Stderr, "WebDAV server warning: %v\n", err)
+	} else {
+		session.WebDAVURL = webdavURL
+		fmt.Printf("WebDAV server listening at %s\n", webdavURL)
+		go func() {
+			if err := internal.ServeWebDAV(ctx, webdavLn, session); err != nil {
+				fmt.Fprintf(os.Stderr, "WebDAV server warning: %v\n", err)
+			}
+		}()
+	}
 
 	defer func() {
 		_ = internal.SyncDolphinMenuProfile(kp.DeviceID.String(), nil, binPath, opts.profile)

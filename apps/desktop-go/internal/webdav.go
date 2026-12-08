@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,7 +21,42 @@ type davProp struct {
 	Href         string
 }
 
+// ListenWebDAV binds the preferred address (e.g. 127.0.0.1:47825) or falls back
+// to an available local port if another user or profile already holds it.
+func ListenWebDAV(preferredAddr string) (net.Listener, string, error) {
+	if ln, err := net.Listen("tcp", preferredAddr); err == nil {
+		return ln, "webdav://" + ln.Addr().String() + "/", nil
+	}
+
+	host, portStr, splitErr := net.SplitHostPort(preferredAddr)
+	if splitErr != nil {
+		host = "127.0.0.1"
+	}
+	if basePort, convErr := strconv.Atoi(portStr); convErr == nil {
+		for offset := 1; offset <= 20; offset++ {
+			addr := net.JoinHostPort(host, strconv.Itoa(basePort+offset))
+			if ln, err := net.Listen("tcp", addr); err == nil {
+				return ln, "webdav://" + ln.Addr().String() + "/", nil
+			}
+		}
+	}
+
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
+	if err != nil {
+		return nil, "", err
+	}
+	return ln, "webdav://" + ln.Addr().String() + "/", nil
+}
+
 func StartWebDAVServer(ctx context.Context, addr string, session *DaemonSession) error {
+	ln, _, err := ListenWebDAV(addr)
+	if err != nil {
+		return err
+	}
+	return ServeWebDAV(ctx, ln, session)
+}
+
+func ServeWebDAV(ctx context.Context, ln net.Listener, session *DaemonSession) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -39,13 +76,13 @@ func StartWebDAVServer(ctx context.Context, addr string, session *DaemonSession)
 		}
 	})
 
-	srv := &http.Server{Addr: addr, Handler: mux}
+	srv := &http.Server{Handler: mux}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Shutdown(context.Background())
 	}()
 
-	err := srv.ListenAndServe()
+	err := srv.Serve(ln)
 	if err == http.ErrServerClosed {
 		return nil
 	}
@@ -94,6 +131,22 @@ func handleWebDAVPropfind(w http.ResponseWriter, r *http.Request, session *Daemo
 	peerID := ResolvePeerID(session.Profile, peerQuery)
 	resp, err := session.BrowseRemoteDir(r.Context(), peerID, relPath)
 	if err != nil || resp.Error != "" {
+		if relPath != "" {
+			if fileEntry, ok := lookupRemoteFileEntry(r.Context(), session, peerID, relPath); ok {
+				fileHref := "/" + url.PathEscape(peerQuery)
+				for _, seg := range strings.Split(relPath, "/") {
+					fileHref += "/" + url.PathEscape(seg)
+				}
+				writeMultiStatus(w, []davProp{{
+					Href:         fileHref,
+					DisplayName:  fileEntry.Name,
+					IsDir:        false,
+					ByteSize:     fileEntry.ByteSize,
+					ModifiedUnix: fileEntry.ModifiedUnix,
+				}})
+				return
+			}
+		}
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -135,6 +188,24 @@ func handleWebDAVPropfind(w http.ResponseWriter, r *http.Request, session *Daemo
 	writeMultiStatus(w, items)
 }
 
+func lookupRemoteFileEntry(ctx context.Context, session *DaemonSession, peerID, relPath string) (DirEntry, bool) {
+	parentDir := path.Dir(relPath)
+	if parentDir == "." {
+		parentDir = ""
+	}
+	resp, err := session.BrowseRemoteDir(ctx, peerID, parentDir)
+	if err != nil || resp.Error != "" {
+		return DirEntry{}, false
+	}
+	base := path.Base(relPath)
+	for _, e := range resp.Entries {
+		if e.Name == base && !e.IsDir {
+			return e, true
+		}
+	}
+	return DirEntry{}, false
+}
+
 func handleWebDAVGet(w http.ResponseWriter, r *http.Request, session *DaemonSession) {
 	peerQuery, relPath := splitWebDAVPath(r.URL.Path)
 	if peerQuery == "" || relPath == "" {
@@ -143,6 +214,19 @@ func handleWebDAVGet(w http.ResponseWriter, r *http.Request, session *DaemonSess
 	}
 
 	peerID := ResolvePeerID(session.Profile, peerQuery)
+	if r.Method == http.MethodHead {
+		if entry, ok := lookupRemoteFileEntry(r.Context(), session, peerID, relPath); ok {
+			w.Header().Set("Content-Length", strconv.FormatInt(entry.ByteSize, 10))
+			if entry.ModifiedUnix > 0 {
+				w.Header().Set("Last-Modified", time.Unix(entry.ModifiedUnix, 0).UTC().Format(http.TimeFormat))
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+
 	localPath, err := session.RequestRemoteFileAndWait(r.Context(), peerID, relPath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)

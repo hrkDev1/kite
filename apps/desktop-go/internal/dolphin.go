@@ -41,6 +41,10 @@ func SyncDolphinMenu(ownDeviceID string, devices []PeerSummary, binaryPath strin
 }
 
 func SyncDolphinMenuProfile(ownDeviceID string, devices []PeerSummary, binaryPath string, profile string) error {
+	return SyncDolphinMenuProfileWithWebDAV(ownDeviceID, devices, binaryPath, profile, "webdav://127.0.0.1:47825/")
+}
+
+func SyncDolphinMenuProfileWithWebDAV(ownDeviceID string, devices []PeerSummary, binaryPath string, profile string, webdavURL string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -52,8 +56,12 @@ func SyncDolphinMenuProfile(ownDeviceID string, devices []PeerSummary, binaryPat
 	}
 	slug := profileSlug(profile)
 	desktopFile := "airbridge-send.desktop"
+	remoteFile := "kite-devices.desktop"
+	remoteName := "Kite Devices"
 	if slug != "" {
 		desktopFile = "airbridge-send-" + slug + ".desktop"
+		remoteFile = "kite-devices-" + slug + ".desktop"
+		remoteName = "Kite Devices (" + slug + ")"
 	}
 	target := filepath.Join(menuDir, desktopFile)
 
@@ -66,7 +74,7 @@ func SyncDolphinMenuProfile(ownDeviceID string, devices []PeerSummary, binaryPat
 
 	if len(peers) == 0 {
 		_ = os.Remove(target)
-		_ = os.Remove(filepath.Join(home, ".local", "share", "remoteview", "kite-devices.desktop"))
+		_ = os.Remove(filepath.Join(home, ".local", "share", "remoteview", remoteFile))
 		if bin, err := exec.LookPath("kbuildsycoca6"); err == nil {
 			_ = exec.Command(bin).Start()
 		} else if bin, err := exec.LookPath("kbuildsycoca5"); err == nil {
@@ -75,10 +83,13 @@ func SyncDolphinMenuProfile(ownDeviceID string, devices []PeerSummary, binaryPat
 		return nil
 	}
 
+	if strings.TrimSpace(webdavURL) == "" {
+		webdavURL = "webdav://127.0.0.1:47825/"
+	}
 	remoteDir := filepath.Join(home, ".local", "share", "remoteview")
 	if os.MkdirAll(remoteDir, 0o755) == nil {
-		remoteEntry := "[Desktop Entry]\nName=Kite Devices\nIcon=folder-remote\nType=Link\nURL=webdav://127.0.0.1:47825/\n"
-		_ = os.WriteFile(filepath.Join(remoteDir, "kite-devices.desktop"), []byte(remoteEntry), 0o644)
+		remoteEntry := fmt.Sprintf("[Desktop Entry]\nName=%s\nIcon=folder-remote\nType=Link\nURL=%s\n", remoteName, webdavURL)
+		_ = os.WriteFile(filepath.Join(remoteDir, remoteFile), []byte(remoteEntry), 0o644)
 	}
 
 	var b strings.Builder

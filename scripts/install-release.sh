@@ -35,9 +35,15 @@ if [[ "$INSTALL_HUB" == true ]]; then
     echo "Prebuilt hub binary is currently published for linux-amd64 only." >&2
     exit 1
   fi
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet airbridge-hub.service 2>/dev/null; then
+    echo "==> Stopping existing airbridge-hub.service"
+    systemctl --user stop airbridge-hub.service
+  fi
   URL="https://github.com/${REPO}/releases/latest/download/airbridge-hub-linux-amd64"
   echo "==> Downloading airbridge-hub from ${URL}"
-  curl -fsSL "$URL" -o "${BIN_DIR}/airbridge-hub"
+  curl -fsSL "$URL" -o "${BIN_DIR}/airbridge-hub.new"
+  rm -f "${BIN_DIR}/airbridge-hub"
+  mv -f "${BIN_DIR}/airbridge-hub.new" "${BIN_DIR}/airbridge-hub"
   chmod +x "${BIN_DIR}/airbridge-hub"
 
   mkdir -p "${HOME}/.local/share/airbridge"
@@ -57,15 +63,23 @@ WantedBy=default.target
 EOF
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload
-    systemctl --user enable --now airbridge-hub.service
+    systemctl --user enable airbridge-hub.service
+    systemctl --user restart airbridge-hub.service
   fi
   echo "Hub installed and started! Port: 5678 (set AIRBRIDGE_PASSCODE or claim via app)."
   exit 0
 fi
 
+if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet airbridge-desktop.service 2>/dev/null; then
+  echo "==> Stopping existing airbridge-desktop.service"
+  systemctl --user stop airbridge-desktop.service
+fi
+
 URL="https://github.com/${REPO}/releases/latest/download/kite-linux-${GOARCH}"
 echo "==> Downloading kite from ${URL}"
-curl -fsSL "$URL" -o "${BIN_DIR}/kite"
+curl -fsSL "$URL" -o "${BIN_DIR}/kite.new"
+rm -f "${BIN_DIR}/kite" "${BIN_DIR}/airbridge-desktop"
+mv -f "${BIN_DIR}/kite.new" "${BIN_DIR}/kite"
 chmod +x "${BIN_DIR}/kite"
 ln -sf "${BIN_DIR}/kite" "${BIN_DIR}/airbridge-desktop"
 
@@ -131,7 +145,8 @@ EOF
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload
-  systemctl --user enable --now airbridge-desktop.service
+  systemctl --user enable airbridge-desktop.service
+  systemctl --user restart airbridge-desktop.service
 fi
 
 echo "Kite installed! Reload your shell and run 'kite network' or 'kite tailscale'."

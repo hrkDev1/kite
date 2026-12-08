@@ -15,8 +15,18 @@ command -v systemctl >/dev/null 2>&1 || { echo "Error: systemd (systemctl) is re
 
 mkdir -p "$BIN_DIR" "$UNIT_DIR"
 
+if systemctl --user is-active --quiet "${UNIT_NAME}" 2>/dev/null; then
+  echo "==> Stopping existing ${UNIT_NAME}"
+  systemctl --user stop "${UNIT_NAME}"
+fi
+
+echo "==> Removing any previous kite installation in ${BIN_DIR}"
+rm -f "${BIN_DIR}/kite" "${BIN_DIR}/airbridge-desktop" "${BIN_DIR}/kite.new"
+
 echo "==> Building kite into ${BIN_DIR}/kite"
-(cd "${REPO_ROOT}/apps/desktop-go" && go build -o "${BIN_DIR}/kite" .)
+(cd "${REPO_ROOT}/apps/desktop-go" && go build -o "${BIN_DIR}/kite.new" .)
+mv -f "${BIN_DIR}/kite.new" "${BIN_DIR}/kite"
+chmod +x "${BIN_DIR}/kite"
 ln -sf "${BIN_DIR}/kite" "${BIN_DIR}/airbridge-desktop"
 
 echo "==> Setting up shell integration"
@@ -91,7 +101,8 @@ WantedBy=default.target
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now "${UNIT_NAME}"
+systemctl --user enable "${UNIT_NAME}"
+systemctl --user restart "${UNIT_NAME}"
 
 echo ""
 echo "Kite desktop client installed!"
