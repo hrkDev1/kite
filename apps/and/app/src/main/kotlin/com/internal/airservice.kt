@@ -65,8 +65,6 @@ class AirBridgeService : Service() {
             logEvent("Queued invite/passcode for reconnect")
         }
         if (newInvite != null || forceReconnect) {
-            // Force immediate reconnect so the new invite token or hub settings take effect right
-            // away
             manualReconnectRequested = true
             sessionClient?.disconnect()
             disconnectSignal?.complete(Unit)

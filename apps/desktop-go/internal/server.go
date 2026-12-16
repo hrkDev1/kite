@@ -78,12 +78,18 @@ func AutoPairOnStartup(ctx context.Context, profile, explicitWS, binaryPath stri
 		return nil, "", err
 	}
 
-	if existing, err := LoadClientConfig(cfgPath); err == nil && existing.FallbackWSURL != "" {
+	existing, loadErr := LoadClientConfig(cfgPath)
+	if loadErr == nil && existing.FallbackWSURL != "" {
 		_ = EnsureUserService(binaryPath, profile, existing.FallbackWSURL)
 		return existing, "", nil
 	}
 
-	wsURL, httpBase, fp, hubName, err := resolveHubTarget(explicitWS)
+	var mode, iface string
+	if loadErr == nil && existing != nil {
+		mode, iface = existing.InterfaceMode, existing.PinnedInterface
+	}
+
+	wsURL, httpBase, fp, hubName, err := resolveHubTarget(explicitWS, mode, iface)
 	if err != nil {
 		return nil, "", err
 	}
@@ -98,6 +104,8 @@ func AutoPairOnStartup(ctx context.Context, profile, explicitWS, binaryPath stri
 		PinnedFingerprint: fp,
 		FallbackWSURL:     wsURL,
 		AutoAcceptTrusted: true,
+		InterfaceMode:     mode,
+		PinnedInterface:   iface,
 	}
 	cfg.UpsertNetwork(NetworkEntry{
 		HubName:           hubName,
@@ -136,7 +144,7 @@ func ShowConnectionAndPairNetwork(ctx context.Context, profile, newHubWS, invite
 		next = &ClientConfig{AutoAcceptTrusted: true}
 	}
 
-	wsURL, httpBase, fp, hubName, err := resolveHubTarget(newHubWS)
+	wsURL, httpBase, fp, hubName, err := resolveHubTarget(newHubWS, next.InterfaceMode, next.PinnedInterface)
 	if err != nil {
 		return nil, "", err
 	}
@@ -197,6 +205,9 @@ func PrintStatus(profile string) error {
 
 	fmt.Printf("Active Hub: %s (%s)\n", cfg.HubName, cfg.FallbackWSURL)
 	fmt.Printf("ReceiveDir: %s\n", EffectiveReceiveDir(profile))
+	if cfg.InterfaceMode != "" || cfg.PinnedInterface != "" {
+		fmt.Printf("Interface : mode=%q pinned=%q\n", cfg.InterfaceMode, cfg.PinnedInterface)
+	}
 	if len(cfg.Networks) > 0 {
 		fmt.Println("Networks  :")
 		for i, n := range cfg.Networks {
@@ -225,7 +236,7 @@ func CreateOrJoinNetworkInteractive(
 
 	if wsURL == "" {
 		fmt.Println("Scanning LAN for available AirBridge hubs...")
-		scanned, _ := ScanAvailableHubs(ctx, 2500*time.Millisecond)
+		scanned, _ := ScanAvailableHubs(ctx, 2500*time.Millisecond, cfg.InterfaceMode)
 		for i, item := range scanned {
 			state := "New"
 			if item.Claimed {
@@ -276,7 +287,7 @@ func CreateOrJoinNetworkInteractive(
 		return nil, "", fmt.Errorf("no hub selected or discovered")
 	}
 	if httpBase == "" {
-		_, httpBase, _, _, _ = resolveHubTarget(wsURL)
+		_, httpBase, _, _, _ = resolveHubTarget(wsURL, cfg.InterfaceMode, cfg.PinnedInterface)
 	}
 
 	isCreate := false
@@ -367,7 +378,7 @@ func normalizeManualWS(raw string) string {
 	return trimmed
 }
 
-func resolveHubTarget(explicitWS string) (wsURL, httpBase, fingerprint, hubName string, err error) {
+func resolveHubTarget(explicitWS, mode, ifaceName string) (wsURL, httpBase, fingerprint, hubName string, err error) {
 	trimmed := strings.TrimSpace(explicitWS)
 	if trimmed != "" {
 		httpBase = trimmed
@@ -381,7 +392,7 @@ func resolveHubTarget(explicitWS string) (wsURL, httpBase, fingerprint, hubName 
 		return trimmed, httpBase, "", "Explicit Hub", nil
 	}
 
-	hub, err := DiscoverHubOnce("_airbridge._tcp.local.", 2*time.Second)
+	hub, err := DiscoverHubOnce("_airbridge._tcp.local.", 2*time.Second, mode, ifaceName)
 	if err != nil {
 		return "", "", "", "", err
 	}

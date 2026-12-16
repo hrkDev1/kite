@@ -20,8 +20,16 @@ type DiscoveredHub struct {
 	Fingerprint  string
 }
 
-func DiscoverHubOnce(serviceType string, timeout time.Duration) (*DiscoveredHub, error) {
-	resolver, err := zeroconf.NewResolver(nil)
+func DiscoverHubOnce(serviceType string, timeout time.Duration, mode, ifaceName string) (*DiscoveredHub, error) {
+	pinned, err := ResolvePinIface(mode, ifaceName)
+	if err != nil {
+		return nil, err
+	}
+	var resolverOpts []zeroconf.ClientOption
+	if pinned != nil {
+		resolverOpts = append(resolverOpts, zeroconf.SelectIfaces([]net.Interface{pinned.Iface}))
+	}
+	resolver, err := zeroconf.NewResolver(resolverOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -34,13 +42,7 @@ func DiscoverHubOnce(serviceType string, timeout time.Duration) (*DiscoveredHub,
 
 	go func() {
 		for entry := range entries {
-			var hostIP net.IP
-			for _, ip := range entry.AddrIPv4 {
-				if !ip.IsLoopback() {
-					hostIP = ip
-					break
-				}
-			}
+			hostIP := pickEntryIPv4(entry.AddrIPv4, mode)
 			if hostIP == nil {
 				continue
 			}
@@ -82,13 +84,31 @@ func DiscoverHubOnce(serviceType string, timeout time.Duration) (*DiscoveredHub,
 	}
 }
 
+func pickEntryIPv4(addrs []net.IP, mode string) net.IP {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	for _, ip := range addrs {
+		v4 := ip.To4()
+		if v4 == nil || v4.IsLoopback() {
+			continue
+		}
+		if mode == "tailscale" && !cgnatNet.Contains(v4) {
+			continue
+		}
+		if mode == "lan" && cgnatNet.Contains(v4) {
+			continue
+		}
+		return v4
+	}
+	return nil
+}
+
 type AvailableHubInfo struct {
 	Hub         *DiscoveredHub
 	NetworkName string
 	Claimed     bool
 }
 
-func DiscoverAllHubs(serviceType string, timeout time.Duration) ([]*DiscoveredHub, error) {
+func DiscoverAllHubs(serviceType string, timeout time.Duration, mode string) ([]*DiscoveredHub, error) {
 	resolver, err := zeroconf.NewResolver(nil)
 	if err != nil {
 		return nil, err
@@ -103,13 +123,7 @@ func DiscoverAllHubs(serviceType string, timeout time.Duration) ([]*DiscoveredHu
 
 	go func() {
 		for entry := range entries {
-			var hostIP net.IP
-			for _, ip := range entry.AddrIPv4 {
-				if !ip.IsLoopback() {
-					hostIP = ip
-					break
-				}
-			}
+			hostIP := pickEntryIPv4(entry.AddrIPv4, mode)
 			if hostIP == nil {
 				continue
 			}
@@ -151,8 +165,8 @@ func DiscoverAllHubs(serviceType string, timeout time.Duration) ([]*DiscoveredHu
 	return out, nil
 }
 
-func ScanAvailableHubs(ctx context.Context, timeout time.Duration) ([]AvailableHubInfo, error) {
-	hubs, err := DiscoverAllHubs("_airbridge._tcp.local.", timeout)
+func ScanAvailableHubs(ctx context.Context, timeout time.Duration, mode string) ([]AvailableHubInfo, error) {
+	hubs, err := DiscoverAllHubs("_airbridge._tcp.local.", timeout, mode)
 	if err != nil {
 		return nil, err
 	}

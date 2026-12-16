@@ -21,8 +21,6 @@ type davProp struct {
 	Href         string
 }
 
-// ListenWebDAV binds the preferred address (e.g. 127.0.0.1:47825) or falls back
-// to an available local port if another user or profile already holds it.
 func ListenWebDAV(preferredAddr string) (net.Listener, string, error) {
 	if ln, err := net.Listen("tcp", preferredAddr); err == nil {
 		return ln, "webdav://" + ln.Addr().String() + "/", nil
@@ -111,7 +109,6 @@ func handleWebDAVPropfind(w http.ResponseWriter, r *http.Request, session *Daemo
 	peerQuery, relPath := splitWebDAVPath(r.URL.Path)
 	var items []davProp
 
-	// Root "/" lists all cached/online trusted peers as folders
 	if peerQuery == "" {
 		items = append(items, davProp{Href: "/", DisplayName: "Kite", IsDir: true, ModifiedUnix: time.Now().Unix()})
 		if depth != "0" {

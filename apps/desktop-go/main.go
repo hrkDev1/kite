@@ -21,6 +21,8 @@ type globalOpts struct {
 	name    string
 	hubURL  string
 	sendTo  string
+	netMode string
+	iface   string
 }
 
 func main() {
@@ -89,6 +91,8 @@ func newRootCmd() *cobra.Command {
 	rootCmd.PersistentFlags().StringVar(&opts.profile, "profile", "", "Isolated profile name for running multiple peers on one host")
 	rootCmd.PersistentFlags().StringVar(&opts.name, "name", "", "Display name advertised to the hub (defaults to hostname)")
 	rootCmd.PersistentFlags().StringVar(&opts.hubURL, "hub", "", "Explicit hub WebSocket URL (e.g. ws://127.0.0.1:5678/ws)")
+	rootCmd.PersistentFlags().StringVar(&opts.netMode, "net-mode", "", "Interface mode: auto, lan, or tailscale")
+	rootCmd.PersistentFlags().StringVar(&opts.iface, "iface", "", "Pin to a specific network interface name (e.g. wlp2s0)")
 	rootCmd.Flags().StringVar(&opts.sendTo, "send-to", "", "Target recipient DeviceId UUID (shorthand for 'send')")
 
 	rootCmd.CompletionOptions.HiddenDefaultCmd = true
@@ -97,6 +101,7 @@ func newRootCmd() *cobra.Command {
 		newPairCmd(&opts),
 		newNetworkCmd(&opts),
 		newTailscaleCmd(&opts),
+		newInterfacesCmd(),
 		newConfigCmd(&opts),
 		newPeersCmd(&opts),
 		newFilesCmd(&opts),
@@ -383,12 +388,32 @@ func newTailscaleCmd(opts *globalOpts) *cobra.Command {
 	return cmd
 }
 
+func newInterfacesCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "interfaces",
+		Short: "List usable network interfaces and their detected mode (lan / tailscale)",
+		RunE: func(_ *cobra.Command, _ []string) error {
+			items := internal.ListIface()
+			if len(items) == 0 {
+				fmt.Println("No usable UP IPv4 interfaces found.")
+				return nil
+			}
+			for _, item := range items {
+				fmt.Printf("%-16s %-16s [%s]\n", item.Iface.Name, item.IPV4.String(), item.Kind)
+			}
+			return nil
+		},
+	}
+}
+
 func newConfigCmd(opts *globalOpts) *cobra.Command {
 	var receiveDir string
+	var netMode string
+	var iface string
 
 	cmd := &cobra.Command{
 		Use:   "config",
-		Short: "View or update AirBridge desktop settings (receive folder, hub)",
+		Short: "View or update AirBridge desktop settings (receive folder, hub, interface)",
 		RunE: func(_ *cobra.Command, _ []string) error {
 			cfgPath, err := internal.DefaultConfigPath(opts.profile)
 			if err != nil {
@@ -398,6 +423,7 @@ func newConfigCmd(opts *globalOpts) *cobra.Command {
 			if err != nil {
 				cfg = &internal.ClientConfig{AutoAcceptTrusted: true}
 			}
+			updated := false
 			if strings.TrimSpace(receiveDir) != "" {
 				abs, absErr := filepath.Abs(strings.TrimSpace(receiveDir))
 				if absErr == nil {
@@ -405,20 +431,39 @@ func newConfigCmd(opts *globalOpts) *cobra.Command {
 				} else {
 					cfg.ReceiveDir = strings.TrimSpace(receiveDir)
 				}
+				updated = true
+			}
+			if strings.TrimSpace(netMode) != "" {
+				cfg.InterfaceMode = strings.ToLower(strings.TrimSpace(netMode))
+				updated = true
+			}
+			if strings.TrimSpace(iface) != "" {
+				v := strings.TrimSpace(iface)
+				if v == "none" || v == "auto" {
+					v = ""
+				}
+				cfg.PinnedInterface = v
+				updated = true
+			}
+			if updated {
 				if err := internal.SaveClientConfig(cfgPath, cfg); err != nil {
 					return err
 				}
-				fmt.Printf("Updated receive folder: %s\n", cfg.ReceiveDir)
+				fmt.Printf("Updated config (%s)\n", cfgPath)
 				return nil
 			}
 			fmt.Printf("Config File : %s\n", cfgPath)
 			fmt.Printf("Active Hub  : %s (%s)\n", cfg.HubName, cfg.FallbackWSURL)
 			fmt.Printf("Receive Dir : %s\n", internal.EffectiveReceiveDir(opts.profile))
+			fmt.Printf("Net Mode    : %s\n", cfg.InterfaceMode)
+			fmt.Printf("Pinned Iface: %s\n", cfg.PinnedInterface)
 			return nil
 		},
 	}
 
 	cmd.Flags().StringVar(&receiveDir, "receive-dir", "", "Directory where received files are saved")
+	cmd.Flags().StringVar(&netMode, "net-mode", "", "Interface mode: auto, lan, or tailscale")
+	cmd.Flags().StringVar(&iface, "iface", "", "Pin to a specific interface name (or 'auto' to clear)")
 	return cmd
 }
 
@@ -496,11 +541,31 @@ func runDaemon(parentCtx context.Context, opts globalOpts, initialInvite string)
 		}
 	}
 
+	netMode, ifaceName := opts.netMode, opts.iface
+	if cfgPath, err := internal.DefaultConfigPath(opts.profile); err == nil {
+		if cfg, err := internal.LoadClientConfig(cfgPath); err == nil {
+			if strings.TrimSpace(netMode) == "" {
+				netMode = cfg.InterfaceMode
+			}
+			if strings.TrimSpace(ifaceName) == "" {
+				ifaceName = cfg.PinnedInterface
+			}
+		}
+	}
+	pinned, err := internal.ResolvePinIface(netMode, ifaceName)
+	if err != nil {
+		return err
+	}
+
 	session := &internal.DaemonSession{
 		Keypair:     kp,
 		DisplayName: displayName,
 		BinaryPath:  binPath,
 		Profile:     opts.profile,
+	}
+	if pinned != nil {
+		session.LocalIP = pinned.IPV4
+		fmt.Printf("Pinned interface: %s (%s) [%s]\n", pinned.Iface.Name, pinned.IPV4.String(), pinned.Kind)
 	}
 
 	reconnectCh := make(chan string, 1)
@@ -573,7 +638,7 @@ func runDaemon(parentCtx context.Context, opts globalOpts, initialInvite string)
 			backoff = time.Second
 		default:
 		}
-		wsTarget, httpBase, _, _, err := resolveHubWithMetadata(opts.profile, opts.hubURL)
+		wsTarget, httpBase, _, _, err := resolveHubWithMetadata(opts.profile, opts.hubURL, netMode, ifaceName)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Hub lookup failed (%v), retrying in %s\n", err, backoff)
 			select {
@@ -650,7 +715,7 @@ func ensureDolphinExtension(profile, binaryPath string) error {
 	return internal.SyncDolphinMenuProfile(kp.DeviceID.String(), nil, binaryPath, profile)
 }
 
-func resolveHubWithMetadata(profile, explicitWS string) (wsURL, httpBase, fingerprint, hubName string, err error) {
+func resolveHubWithMetadata(profile, explicitWS, mode, ifaceName string) (wsURL, httpBase, fingerprint, hubName string, err error) {
 	trimmed := strings.TrimSpace(explicitWS)
 	if trimmed == "" {
 		if cfgPath, err := internal.DefaultConfigPath(profile); err == nil {
@@ -672,7 +737,7 @@ func resolveHubWithMetadata(profile, explicitWS string) (wsURL, httpBase, finger
 		return trimmed, httpBase, "", "Explicit Hub", nil
 	}
 
-	hub, err := internal.DiscoverHubOnce("_airbridge._tcp.local.", 2*time.Second)
+	hub, err := internal.DiscoverHubOnce("_airbridge._tcp.local.", 2*time.Second, mode, ifaceName)
 	if err != nil {
 		return "", "", "", "", err
 	}

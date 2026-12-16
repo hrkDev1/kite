@@ -22,6 +22,8 @@ type ClientConfig struct {
 	Networks          []NetworkEntry `json:"networks,omitempty"`
 	BrowseRoot        string         `json:"browse_root,omitempty"`
 	DisableBrowse     bool           `json:"disable_browse"`
+	InterfaceMode     string         `json:"interface_mode,omitempty"`
+	PinnedInterface   string         `json:"pinned_interface,omitempty"`
 }
 
 func EffectiveReceiveDir(profile string) string {

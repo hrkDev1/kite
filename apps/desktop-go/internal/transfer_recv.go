@@ -22,20 +22,23 @@ type DirectReceiverTicket struct {
 	DoneCh    <-chan error
 }
 
-// SpawnDirectReceiver binds an ephemeral port (0.0.0.0:0) accepting a single authenticated
-// PUT /direct/{transferID} upload, verifying exact byteSize and expectedSHA256 before saving.
 func SpawnDirectReceiver(
 	transferID string,
 	rawFileName string,
 	expectedSize int64,
 	expectedSHA256 string,
 	destDir string,
+	localIP net.IP,
 ) (*DirectReceiverTicket, error) {
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return nil, err
 	}
+	bindHost := "0.0.0.0"
+	if localIP != nil {
+		bindHost = localIP.String()
+	}
 
-	ln, err := net.Listen("tcp", "0.0.0.0:0")
+	ln, err := net.Listen("tcp", net.JoinHostPort(bindHost, "0"))
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +94,6 @@ func SpawnDirectReceiver(
 	})
 
 	go func() {
-		// Automatically close listener if sender never connects within 15s (falls back to HubRelay)
 		timer := time.AfterFunc(15*time.Second, func() {
 			_ = os.Remove(partPath)
 			finish(fmt.Errorf("direct receive timed out"))
@@ -104,14 +106,18 @@ func SpawnDirectReceiver(
 		}
 	}()
 
+	endpoints := collectLanCandidates(port)
+	if localIP != nil {
+		endpoints = []string{net.JoinHostPort(localIP.String(), fmt.Sprintf("%d", port))}
+	}
+
 	return &DirectReceiverTicket{
-		Endpoints: collectLanCandidates(port),
+		Endpoints: endpoints,
 		Token:     token,
 		DoneCh:    doneCh,
 	}, nil
 }
 
-// DownloadFromHubRelay fetches a staged payload over HTTP GET when DirectLan was unreachable.
 func DownloadFromHubRelay(
 	hubBaseURL string,
 	relayPath string,

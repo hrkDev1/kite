@@ -1,4 +1,4 @@
-//! Ephemeral peer-to-peer HTTP receiver and direct-with-fallback sender for `TransferRoute::DirectLan`.
+
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -19,30 +19,20 @@ use tokio::time::timeout;
 
 use crate::{StreamVerifier, TransferError, generate_relay_token, sanitize_file_name};
 
-/// Maximum time the ephemeral direct listener waits for the sender to connect.
 const DIRECT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Result returned when an ephemeral direct LAN receiver finishes or aborts.
 #[derive(Debug)]
 pub struct DirectReceiveOutcome {
-    /// Final verified destination file path on disk.
     pub saved_path: PathBuf,
 }
-
-/// Handle returned by [`spawn_direct_receiver`] for local/loopback direct transfers.
+.
 pub struct DirectReceiverTicket {
-    /// Ephemeral TCP port the receiver is listening on.
     pub port: u16,
-    /// Single-use bearer token required for `PUT /direct/{transfer_id}`.
     pub token: String,
-    /// Resolves with the verified destination path once the upload completes.
+
     pub completion: oneshot::Receiver<Result<PathBuf, TransferError>>,
 }
 
-/// Starts a single-use, ephemeral HTTP `PUT /direct/{transfer_id}` listener on `0.0.0.0:0`.
-///
-/// # Errors
-/// Returns [`TransferError`] if binding the listener or creating `download_dir` fails.
 pub async fn spawn_direct_receiver(
     transfer_id: TransferId,
     raw_file_name: &str,
@@ -118,15 +108,13 @@ struct DirectServerState {
     expected_sha256: String,
     part_path: PathBuf,
     final_path: PathBuf,
-    /// Single-use completion signal; `None` once an upload attempt has claimed the slot.
     completion_tx: Mutex<Option<oneshot::Sender<Result<PathBuf, TransferError>>>>,
 }
 
-/// Detects the primary outbound local LAN IPv4 address without sending network packets.
+
 #[must_use]
 pub fn detect_primary_lan_ip() -> Option<IpAddr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    // UDP connect() on a non-routed address only queries the OS routing table
     socket.connect("192.0.2.1:80").ok()?;
     let ip = socket.local_addr().ok()?.ip();
     if ip.is_loopback() || ip.is_unspecified() {
@@ -136,13 +124,6 @@ pub fn detect_primary_lan_ip() -> Option<IpAddr> {
     }
 }
 
-/// Starts a single-use, ephemeral HTTP `PUT /direct/{transfer_id}` listener on `0.0.0.0:0`.
-///
-/// Returns `(advertised_candidates, single_use_token, join_handle)` immediately so the
-/// recipient can send `TransferDecision` with `DirectEndpoint` over the hub WebSocket.
-///
-/// # Errors
-/// Returns [`TransferError`] if no LAN interface is found or the ephemeral TCP port fails to bind.
 pub async fn spawn_ephemeral_direct_receiver(
     transfer_id: TransferId,
     raw_file_name: &str,
@@ -237,7 +218,6 @@ async fn handle_direct_put(
         return StatusCode::UNAUTHORIZED;
     }
 
-    // Claim single-use slot atomically; reject concurrent/duplicate uploads
     let Some(done_tx) = state.completion_tx.lock().await.take() else {
         return StatusCode::CONFLICT;
     };
@@ -295,13 +275,7 @@ async fn stream_and_verify_to_disk(
 
     Ok(state.final_path.clone())
 }
-/// Attempts direct LAN upload across candidate addresses with a 1.5s connect timeout.
-///
-/// Returns `Ok(())` if the file was streamed directly to the recipient, or `Err` if
-/// AP isolation / firewall blocked direct reachability (signaling caller to use `HubRelay`).
-///
-/// # Errors
-/// Returns [`TransferError::NotImplemented`] if no candidate address accepts the upload.
+
 pub async fn try_direct_lan_upload(
     transfer_id: TransferId,
     candidates: &[SocketAddr],

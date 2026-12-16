@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -54,10 +56,23 @@ type DaemonSession struct {
 	inbound       map[string]*PendingInbound
 	pendingBrowse map[string]chan ListDirResponse
 	fileWaiters   map[string]chan string
+	LocalIP       net.IP
 }
 
 func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken string) error {
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	var dialOpts *websocket.DialOptions
+	if s.LocalIP != nil {
+		dialer := &net.Dialer{
+			Timeout:   10 * time.Second,
+			LocalAddr: &net.TCPAddr{IP: s.LocalIP},
+		}
+		dialOpts = &websocket.DialOptions{
+			HTTPClient: &http.Client{
+				Transport: &http.Transport{DialContext: dialer.DialContext},
+			},
+		}
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, dialOpts)
 	if err != nil {
 		return err
 	}
@@ -171,6 +186,7 @@ func (s *DaemonSession) RunLoop(ctx context.Context, wsURL string, inviteToken s
 				offer.ByteSize,
 				offer.SHA256Hex,
 				destDir,
+				s.LocalIP,
 			)
 			if err != nil {
 				continue

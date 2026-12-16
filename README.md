@@ -84,8 +84,9 @@ select the hub and enter the same passcode to enroll as Trusted.
 |`kite config `| view settings and set `--received-dir <path>` (e.g , `~/Downloads/Kite`)
 |`kite whoami`| print this device UUID , Ed25519 public ket , and fingerprint |
 |`kite pull <peer> <remote path>`| download a file from aremote trusted peer|
+| `kite interfaces` | list usable network interfaces and their detected mode (`lan` / `tailscale`) |
+| `kite config` | view settings and set `--receive-dir <path>`, `--net-mode <auto\|lan\|tailscale>`, or `--iface <name>` |
 
-since the shell was already odified you can also use , send <peer> <file name > easier 
 
 **Global Flags:** `--profile <name>` (isolated peer profile on one host), `--name <display-name>`, `--hub <ws-url>`
 
@@ -165,6 +166,22 @@ or connect to the explicit hub:
 #List cached trusted peers and send files 
 ./airbridge peers
 ./airbridge send <device-name> ./path/to/file.txt
+
+if your machine has multiple active interfaces , its preferable to pin on as if not then the daemon will boardcast to each interface causing it to disconnect automatically , 
+
+``` bash 
+
+kite interfaces
+
+# run pinned by mode
+kite -net-mode tailscale
+kite --net-mode lan
+
+#pin your interface through this command 
+kite --iface wlan0 
+
+# Persist the setting so running `kite` uses it automatically
+kite config --net-mode lan --iface wlan0
 
 ```
 ## Configration 
