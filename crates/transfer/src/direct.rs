@@ -25,7 +25,7 @@ const DIRECT_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct DirectReceiveOutcome {
     pub saved_path: PathBuf,
 }
-.
+
 pub struct DirectReceiverTicket {
     pub port: u16,
     pub token: String,
